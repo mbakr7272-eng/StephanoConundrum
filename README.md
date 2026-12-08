@@ -61,11 +61,11 @@ All benchmarks were verified independently for mathematical validity and exact c
 
 ### Installation & Running the Benchmark
 ```bash
-git clone https://github.com/mbakr7272-eng/StephanoConundrum.git
-cd StephanoConundrum
-pip install ortools
-python stephano_conundrum_vs_google_ortools.py
-python stephano_conundrum_hard_benchmarks.py
+!git clone https://github.com/mbakr7272-eng/StephanoConundrum.git
+%cd StephanoConundrum
+!pip install -q ortools
+!python stephano_conundrum_vs_google_ortools.py
+!python stephano_conundrum_hard_benchmarks.py
 ```
 
 ### Minimal Python Usage Example
