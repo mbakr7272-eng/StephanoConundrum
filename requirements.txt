@@ -1,0 +1,2 @@
+# Optional dependency: required only for running the head-to-head benchmark against Google OR-Tools
+ortools>=9.8.0
