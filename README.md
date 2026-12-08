@@ -61,7 +61,7 @@ All benchmarks were verified independently for mathematical validity and exact c
 
 ### Installation & Running the Benchmark
 ```bash
-git clone https://github.com
+git clone https://github.com/mbakr7272-eng/StephanoConundrum.git
 cd StephanoConundrum
 python benchmark_vs_google.py
 ```
@@ -89,4 +89,4 @@ print(f"Solved: {result['solved']} | Min Cost: \${result['best_cost']} | Shifts:
 ---
 
 ## 📄 License
-MIT License — Authored under **StephanoConundrum**.
+MIT License — Copyright (c) 2026 `mbakr7272-eng` (**StephanoConundrum**).
