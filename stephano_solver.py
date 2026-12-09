@@ -30,7 +30,6 @@ struct SolveStats {
 static inline int popcnt64(uint64_t x) { return __builtin_popcountll(x); }
 static inline int ctz64(uint64_t x) { return __builtin_ctzll(x); }
 
-// تحديث ذري آمن للتكلفة المشتركة بين الخيوط المتوازية (Lock-free Atomic Min)
 static inline void update_atomic_min(std::atomic<double>* target, double val) {
     double prev = target->load(std::memory_order_relaxed);
     while (val < prev && !target->compare_exchange_weak(
@@ -39,13 +38,13 @@ static inline void update_atomic_min(std::atomic<double>* target, double val) {
 }
 
 // =========================================================================
-// 1. UNIT-COST INDUSTRIAL OPTIMIZATION & AUTO-SECONDARY EXACT COVER ENGINE
+// 1. EXACT COVER (==1) & SET COVER (>=1) INDUSTRIAL OPTIMIZATION ENGINE
 // =========================================================================
 
 struct Cand { double key; int r_idx; };
 
 struct EngineState {
-    int num_cols, num_rows, mode, strategy, max_solutions;
+    int num_cols, num_rows, mode, cover_mode, strategy, max_solutions;
     int c_words, r_words;
     std::vector<uint64_t> primary_mask;
     std::vector<int> dummy_row_for_col;
@@ -107,9 +106,13 @@ bool propagate_ec(EngineState& st, uint64_t* avail, uint64_t* cov, int* cur_sol,
                     cur_cost += st.row_cost[last_r];
                     if (st.mode == 2 && cur_cost >= st.shared_best_cost->load(std::memory_order_relaxed)) return false;
                     const uint64_t* r_cols_ptr = &st.row_cols[last_r * c_words];
-                    const uint64_t* r_conf_ptr = &st.row_conf[last_r * r_words];
                     for (int k = 0; k < c_words; ++k) cov[k] |= r_cols_ptr[k];
-                    for (int k = 0; k < r_words; ++k) avail[k] &= ~r_conf_ptr[k];
+                    if (st.cover_mode == 0) {
+                        const uint64_t* r_conf_ptr = &st.row_conf[last_r * r_words];
+                        for (int k = 0; k < r_words; ++k) avail[k] &= ~r_conf_ptr[k];
+                    } else {
+                        avail[last_r >> 6] &= ~(1ULL << (last_r & 63));
+                    }
                     changed = true;
                     break;
                 }
@@ -123,10 +126,12 @@ bool propagate_ec(EngineState& st, uint64_t* avail, uint64_t* cov, int* cur_sol,
 
 void finalize_solution_rows(EngineState& st, const uint64_t* cov, const int* cur_sol, int cur_len, std::vector<int>& out_full) {
     out_full.assign(cur_sol, cur_sol + cur_len);
-    for (int c = 0; c < st.num_cols; ++c) {
-        if (st.dummy_row_for_col[c] != -1) {
-            if (!(cov[c >> 6] & (1ULL << (c & 63)))) {
-                out_full.push_back(st.dummy_row_for_col[c]);
+    if (st.cover_mode == 0) {
+        for (int c = 0; c < st.num_cols; ++c) {
+            if (st.dummy_row_for_col[c] != -1) {
+                if (!(cov[c >> 6] & (1ULL << (c & 63)))) {
+                    out_full.push_back(st.dummy_row_for_col[c]);
+                }
             }
         }
     }
@@ -171,7 +176,16 @@ void search_cpp(EngineState& st, int depth, const uint64_t* avail_in, const uint
                         while (v) {
                             int rb = ctz64(v);
                             v &= (v - 1ULL);
-                            double uc = st.row_unit_cost[(rw << 6) + rb];
+                            int r_id = (rw << 6) + rb;
+                            double uc = st.row_unit_cost[r_id];
+                            if (st.cover_mode == 1) {
+                                int uncov_cnt = 0;
+                                const uint64_t* rc_ptr = &st.row_cols[r_id * c_words];
+                                for (int k = 0; k < c_words; ++k) {
+                                    uncov_cnt += popcnt64(rc_ptr[k] & ~cov[k] & st.primary_mask[k]);
+                                }
+                                if (uncov_cnt > 0) uc = st.row_cost[r_id] / (double)uncov_cnt;
+                            }
                             if (uc < dyn_min_uc) dyn_min_uc = uc;
                         }
                     }
@@ -215,7 +229,8 @@ void search_cpp(EngineState& st, int depth, const uint64_t* avail_in, const uint
         }
         return;
     }
-
+"""
+_CPP_SOURCE += r"""
     Cand* cands = &st.cand_arena[depth * st.num_rows];
     int n_cands = 0;
     const uint64_t* best_col_ptr = &st.col_rows[best_c * r_words];
@@ -228,17 +243,68 @@ void search_cpp(EngineState& st, int depth, const uint64_t* avail_in, const uint
             int r_idx = (rw << 6) + bit;
             double key = 0.0;
             if (st.mode == 2) {
-                key = st.row_unit_cost[r_idx];
+                if (st.cover_mode == 1) {
+                    int uncov_cnt = 0;
+                    const uint64_t* rc_ptr = &st.row_cols[r_idx * c_words];
+                    for (int k = 0; k < c_words; ++k) {
+                        uncov_cnt += popcnt64(rc_ptr[k] & ~cov[k] & st.primary_mask[k]);
+                    }
+                    if (uncov_cnt == 0) {
+                        avail[r_idx >> 6] &= ~(1ULL << (r_idx & 63));
+                        continue;
+                    }
+                    key = st.row_cost[r_idx] / (double)uncov_cnt;
+                } else {
+                    key = st.row_unit_cost[r_idx];
+                }
             } else if (st.strategy == 0) {
                 int imp = 0;
                 const uint64_t* r_conf_ptr = &st.row_conf[r_idx * r_words];
                 for (int k = 0; k < r_words; ++k) imp += popcnt64(avail[k] & r_conf_ptr[k]);
-                key = imp * 10000.0 + st.row_static_w[r_idx];
+                key = (st.cover_mode == 0) ? (imp * 10000.0 + st.row_static_w[r_idx]) : (-imp * 10000.0 + st.row_static_w[r_idx]);
             } else {
                 key = st.row_static_w[r_idx];
             }
             cands[n_cands++] = {key, r_idx};
         }
+    }
+
+    // Dynamic Dominance Pruning for Set Cover (mode == 2 && cover_mode == 1)
+    if (st.cover_mode == 1 && st.mode == 2 && n_cands > 1) {
+        int filtered = 0;
+        for (int i = 0; i < n_cands; ++i) {
+            int ri = cands[i].r_idx;
+            const uint64_t* cols_i = &st.row_cols[ri * c_words];
+            double cost_i = st.row_cost[ri];
+            bool dominated = false;
+            for (int j = 0; j < n_cands; ++j) {
+                if (i == j) continue;
+                int rj = cands[j].r_idx;
+                double cost_j = st.row_cost[rj];
+                if (cost_i < cost_j - 1e-12) continue;
+                const uint64_t* cols_j = &st.row_cols[rj * c_words];
+                bool is_subset = true;
+                bool is_equal = true;
+                for (int k = 0; k < c_words; ++k) {
+                    uint64_t eff_i = cols_i[k] & ~cov[k] & st.primary_mask[k];
+                    uint64_t eff_j = cols_j[k] & ~cov[k] & st.primary_mask[k];
+                    if ((eff_i & eff_j) != eff_i) { is_subset = false; break; }
+                    if (eff_i != eff_j) is_equal = false;
+                }
+                if (is_subset) {
+                    if (cost_i > cost_j + 1e-12 || !is_equal || ri > rj) {
+                        dominated = true;
+                        break;
+                    }
+                }
+            }
+            if (!dominated) {
+                cands[filtered++] = cands[i];
+            } else {
+                avail[ri >> 6] &= ~(1ULL << (ri & 63));
+            }
+        }
+        n_cands = filtered;
     }
 
     std::sort(cands, cands + n_cands, [](const Cand& a, const Cand& b) { return a.key < b.key; });
@@ -249,27 +315,42 @@ void search_cpp(EngineState& st, int depth, const uint64_t* avail_in, const uint
     for (int i = 0; i < n_cands; ++i) {
         if (st.abort_flag->load(std::memory_order_relaxed)) return;
         int r_idx = cands[i].r_idx;
-        if (st.mode == 2 && (cur_cost + st.row_cost[r_idx]) >= (st.shared_best_cost->load(std::memory_order_relaxed) - 1e-9)) continue;
+        if (st.mode == 2 && (cur_cost + st.row_cost[r_idx]) >= (st.shared_best_cost->load(std::memory_order_relaxed) - 1e-9)) {
+            if (st.cover_mode == 1) avail[r_idx >> 6] &= ~(1ULL << (r_idx & 63));
+            continue;
+        }
         st.nodes++;
         const uint64_t* r_cols_ptr = &st.row_cols[r_idx * c_words];
-        const uint64_t* r_conf_ptr = &st.row_conf[r_idx * r_words];
         for (int k = 0; k < c_words; ++k) nxt_cov[k] = cov[k] | r_cols_ptr[k];
-        for (int k = 0; k < r_words; ++k) nxt_avail[k] = avail[k] & ~r_conf_ptr[k];
+
+        if (st.cover_mode == 0) {
+            const uint64_t* r_conf_ptr = &st.row_conf[r_idx * r_words];
+            for (int k = 0; k < r_words; ++k) nxt_avail[k] = avail[k] & ~r_conf_ptr[k];
+        } else {
+            for (int k = 0; k < r_words; ++k) nxt_avail[k] = avail[k];
+            nxt_avail[r_idx >> 6] &= ~(1ULL << (r_idx & 63));
+        }
+
         cur_sol[cur_len] = r_idx;
         search_cpp(st, depth + 2, nxt_avail, nxt_cov, cur_sol, cur_len + 1, cur_cost + st.row_cost[r_idx]);
+
+        // Binary Branching Symmetry Breaking for Set Cover: permanently exclude r_idx in subsequent siblings
+        if (st.cover_mode == 1) {
+            avail[r_idx >> 6] &= ~(1ULL << (r_idx & 63));
+        }
     }
 }
 """
 _CPP_SOURCE += r"""
 void run_cpp_solver(
     int num_cols, int num_rows, const int* flat_rows, const int* row_sizes,
-    const double* row_costs, int mode, int strategy, int max_solutions,
+    const double* row_costs, int mode, int cover_mode, int strategy, int max_solutions,
     std::atomic<int>* abort_flag, std::atomic<double>* shared_best_cost, SolveStats* out_stats,
     int* out_best_sol, int* out_best_len, int* out_all_sols, int* out_all_lens
 ) {
     EngineState st;
     st.num_cols = num_cols; st.num_rows = num_rows; st.mode = mode;
-    st.strategy = strategy; st.max_solutions = max_solutions;
+    st.cover_mode = cover_mode; st.strategy = strategy; st.max_solutions = max_solutions;
     st.c_words = (num_cols + 63) >> 6; st.r_words = (num_rows + 63) >> 6;
     st.nodes = 0; st.conflicts = 0; st.sol_count = 0; st.best_sol_len = 0;
     st.local_best_cost = 1e18; st.all_sols_out = out_all_sols;
@@ -291,7 +372,7 @@ void run_cpp_solver(
     st.col_w.assign(num_cols, 1.0); st.best_sol.resize(num_cols);
     st.col_min_cost.assign(num_cols, 1e18);
 
-    int max_depth = (num_cols + 2) * 2;
+    int max_depth = (num_cols + num_rows + 4) * 2;
     st.avail_arena.resize(max_depth * st.r_words, 0ULL);
     st.cov_arena.resize(max_depth * st.c_words, 0ULL);
     st.cand_arena.resize(max_depth * num_rows);
@@ -306,7 +387,7 @@ void run_cpp_solver(
         st.row_cost[r] = rc;
         double avg_c_cost = rc / (double)std::max(1, row_sizes[r]);
         st.row_unit_cost[r] = avg_c_cost;
-        int first_c = flat_rows[pos];
+        int first_c = (row_sizes[r] > 0) ? flat_rows[pos] : -1;
         for (int k = 0; k < row_sizes[r]; ++k) {
             int c = flat_rows[pos++];
             st.row_cols[r * st.c_words + (c >> 6)] |= (1ULL << (c & 63));
@@ -314,10 +395,38 @@ void run_cpp_solver(
             col_freq[c]++;
             if (avg_c_cost < st.col_min_cost[c]) st.col_min_cost[c] = avg_c_cost;
         }
-        if (mode != 2 && row_sizes[r] == 1 && st.dummy_row_for_col[first_c] == -1) {
+        if (cover_mode == 0 && mode != 2 && row_sizes[r] == 1 && first_c >= 0 && st.dummy_row_for_col[first_c] == -1) {
             st.primary_mask[first_c >> 6] &= ~(1ULL << (first_c & 63));
             st.dummy_row_for_col[first_c] = r;
             init_avail[r >> 6] &= ~(1ULL << (r & 63));
+        }
+    }
+
+    // Static Dominance Preprocessing for Set Cover (mode == 2 && cover_mode == 1)
+    if (cover_mode == 1 && mode == 2) {
+        for (int i = 0; i < num_rows; ++i) {
+            if (row_sizes[i] == 0) {
+                init_avail[i >> 6] &= ~(1ULL << (i & 63));
+                continue;
+            }
+            const uint64_t* cols_i = &st.row_cols[i * st.c_words];
+            for (int j = 0; j < num_rows; ++j) {
+                if (i == j || row_sizes[j] < row_sizes[i]) continue;
+                if (st.row_cost[i] < st.row_cost[j] - 1e-12) continue;
+                const uint64_t* cols_j = &st.row_cols[j * st.c_words];
+                bool is_sub = true;
+                bool is_eq = (row_sizes[i] == row_sizes[j]);
+                for (int k = 0; k < st.c_words; ++k) {
+                    if ((cols_i[k] & cols_j[k]) != cols_i[k]) { is_sub = false; break; }
+                    if (cols_i[k] != cols_j[k]) is_eq = false;
+                }
+                if (is_sub) {
+                    if (st.row_cost[i] > st.row_cost[j] + 1e-12 || !is_eq || i > j) {
+                        init_avail[i >> 6] &= ~(1ULL << (i & 63));
+                        break;
+                    }
+                }
+            }
         }
     }
 
@@ -331,15 +440,17 @@ void run_cpp_solver(
         for (int k = 0; k < row_sizes[r]; ++k) {
             int c = flat_rows[pos++];
             w += col_freq[c];
-            uint64_t* r_conf_ptr = &st.row_conf[r * st.r_words];
-            const uint64_t* c_rows_ptr = &st.col_rows[c * st.r_words];
-            for (int rw = 0; rw < st.r_words; ++rw) r_conf_ptr[rw] |= c_rows_ptr[rw];
+            if (cover_mode == 0) {
+                uint64_t* r_conf_ptr = &st.row_conf[r * st.r_words];
+                const uint64_t* c_rows_ptr = &st.col_rows[c * st.r_words];
+                for (int rw = 0; rw < st.r_words; ++rw) r_conf_ptr[rw] |= c_rows_ptr[rw];
+            }
         }
         st.row_static_w[r] = w;
     }
 
     std::vector<uint64_t> init_cov(st.c_words, 0ULL);
-    std::vector<int> cur_sol(num_cols);
+    std::vector<int> cur_sol(num_cols + num_rows);
     search_cpp(st, 0, init_avail.data(), init_cov.data(), cur_sol.data(), 0, 0.0);
 
     out_stats->solved = (st.sol_count > 0) ? 1 : 0;
@@ -733,7 +844,6 @@ bool sdk_search(SudokuCppState& st) {
         }
         sdk_undo(st, mark);
     }
-
     return false;
 }
 """
@@ -909,8 +1019,8 @@ class _SolveStats(ctypes.Structure):
 
 def _load_cpp_lib():
     tmp_dir = tempfile.gettempdir()
-    cpp_path = os.path.join(tmp_dir, "stephano_conundrum_core_v12_1.cpp")
-    so_path = os.path.join(tmp_dir, "stephano_conundrum_core_v12_1.so")
+    cpp_path = os.path.join(tmp_dir, "stephano_conundrum_core_v13_0.cpp")
+    so_path = os.path.join(tmp_dir, "stephano_conundrum_core_v13_0.so")
     if not os.path.exists(so_path):
         with open(cpp_path, "w") as f:
             f.write(_CPP_SOURCE)
@@ -922,7 +1032,7 @@ def _load_cpp_lib():
     lib.run_cpp_solver.argtypes = [
         ctypes.c_int, ctypes.c_int,
         ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
-        ctypes.POINTER(ctypes.c_double), ctypes.c_int, ctypes.c_int,
+        ctypes.POINTER(ctypes.c_double), ctypes.c_int, ctypes.c_int, ctypes.c_int,
         ctypes.c_int, ctypes.POINTER(ctypes.c_int),
         ctypes.POINTER(ctypes.c_double), ctypes.POINTER(_SolveStats),
         ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
@@ -1012,9 +1122,9 @@ class BanditLearner:
             self._save()
 class StephanoConundrum:
     """
-    StephanoConundrum (v12.1) — Zero-Allocation C++17 Self-Learning Constraint Engine:
-    - Lock-free Atomic Parallel Portfolio & Dynamic Lookahead Lower Bound Pruning
-    - Autonomous Secondary Column Discovery in C++17
+    StephanoConundrum (v13.0) — Zero-Allocation C++17 Self-Learning Constraint Engine:
+    - Exact Cover (==1) & Set Cover (>=1) Modes with Dynamic Dominance Pruning
+    - Binary Exclusion Symmetry Breaking & Lock-Free Atomic Parallel Portfolio
     - Native C++17 Stable Spatial Zoning + Luby Xorshift64 Restart Tie-Breaking
     """
     def __init__(self, time_limit=15.0, memory_file="stephano_brain.json"):
@@ -1028,6 +1138,7 @@ class StephanoConundrum:
         mode="first",
         row_costs=None,
         max_solutions=100,
+        cover_type="exact",
     ):
         t0 = time.time()
         if (
@@ -1050,11 +1161,12 @@ class StephanoConundrum:
         if num_cols is not None:
             num_rows = len(problem)
             density = sum(len(r) for r in problem) / max(1, num_cols * num_rows)
-            fp = f"exact_cover_d{int(density*100)}_mode_{mode}"
+            ctype = "set" if cover_type in ("set", "set_cover", ">=") else "exact"
+            fp = f"{ctype}_cover_d{int(density*100)}_mode_{mode}"
             arms = ("cpp_parallel_portfolio", "cpp_lcv_only", "cpp_fail_first_only")
             chosen_arm = self.brain.select_arm(fp, arms)
             res = self._run_cpp_engine(
-                num_cols, problem, mode, row_costs, max_solutions, chosen_arm, t0
+                num_cols, problem, mode, ctype, row_costs, max_solutions, chosen_arm, t0
             )
             self.brain.update(fp, chosen_arm, res["time"], res["solved"])
             res["ai_decision"] = f"Bandit Selected '{chosen_arm}' for [{fp}]"
@@ -1180,7 +1292,7 @@ class StephanoConundrum:
         finally:
             timer.cancel()
     def _run_cpp_engine(
-        self, num_cols, rows_list, mode, row_costs, max_solutions, chosen_arm, t0
+        self, num_cols, rows_list, mode, cover_type, row_costs, max_solutions, chosen_arm, t0
     ):
         num_rows = len(rows_list)
         if num_cols <= 0 or num_rows == 0:
@@ -1196,6 +1308,7 @@ class StephanoConundrum:
             }
 
         mode_id = {"first": 0, "all": 1, "optimal": 2}.get(mode, 0)
+        cover_mode_id = 1 if cover_type == "set" else 0
         flat_list, sizes_list = [], []
         for r in rows_list:
             sizes_list.append(len(r))
@@ -1218,7 +1331,7 @@ class StephanoConundrum:
 
         def worker(strat_id):
             stats = _SolveStats()
-            best_sol = (ctypes.c_int * num_cols)()
+            best_sol = (ctypes.c_int * (num_cols + num_rows))()
             best_len = ctypes.c_int(0)
             all_sols = (
                 (ctypes.c_int * (max_solutions * num_cols))()
@@ -1235,6 +1348,7 @@ class StephanoConundrum:
                 c_sizes,
                 c_costs,
                 mode_id,
+                cover_mode_id,
                 strat_id,
                 max_solutions,
                 ctypes.byref(abort_flag),
@@ -1292,13 +1406,13 @@ class StephanoConundrum:
                         winner = results[0]
 
                     winner["time"] = time.time() - t0
-                    winner["engine"] = "C++17 Zero-Alloc Arena Parallel Portfolio"
+                    winner["engine"] = f"C++17 Zero-Alloc Arena Parallel Portfolio ({cover_type})"
                     return winner
             else:
                 strat = 1 if chosen_arm == "cpp_fail_first_only" else 0
                 res = worker(strat)
                 res["time"] = time.time() - t0
-                res["engine"] = f"C++17 Zero-Alloc Arena Single-Arm (strat={strat})"
+                res["engine"] = f"C++17 Zero-Alloc Arena Single-Arm ({cover_type}, strat={strat})"
                 return res
         finally:
             timer.cancel()
