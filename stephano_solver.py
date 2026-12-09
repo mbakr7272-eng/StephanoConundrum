@@ -21,6 +21,7 @@ _CPP_SOURCE = r"""
 #include <cmath>
 #include <thread>
 #include <atomic>
+#include <chrono>
 
 extern "C" {
 
@@ -1086,12 +1087,30 @@ void run_cpp_sudoku_batch(
             while (!atomic_load_int(global_abort_flag)) {
                 int idx = next_idx.fetch_add(1);
                 if (idx >= num_puzzles) break;
+
+                volatile int local_abort = 0;
+                std::atomic<bool> task_done(false);
+
+                std::thread watchdog([&]() {
+                    while (!task_done.load(std::memory_order_acquire)) {
+                        if (atomic_load_int(global_abort_flag)) {
+                            atomic_store_int(&local_abort, 1);
+                            break;
+                        }
+                        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                    }
+                });
+
                 SolveStats stats;
                 int* sol_ptr = out_batch_sols ? (out_batch_sols + idx * SIZE) : nullptr;
                 run_cpp_sudoku(
                     N, batch_grids + idx * SIZE, nullptr,
-                    0, 1, threshold, global_abort_flag, &stats, sol_ptr
+                    0, 1, threshold, &local_abort, &stats, sol_ptr
                 );
+
+                task_done.store(true, std::memory_order_release);
+                watchdog.join();
+
                 if (stats.solved) total_solved.fetch_add(1);
                 total_nodes.fetch_add(stats.nodes);
             }
@@ -1328,14 +1347,14 @@ class StephanoConundrum:
         self.brain = BanditLearner(memory_file=memory_file)
 
     def _validate_sudoku_grid(self, grid):
-        if not isinstance(grid, list) or len(grid) == 0:
-            raise ValueError("Sudoku grid must be a non-empty 2D list.")
+        if not isinstance(grid, (list, tuple)) or len(grid) == 0:
+            raise ValueError("Sudoku grid must be a non-empty 2D sequence.")
         N = len(grid)
         B = math.isqrt(N)
         if N < 1 or N > 64 or B * B != N:
             raise ValueError(f"Grid size N={N} is invalid. N must be a perfect square between 1 and 64.")
         for r_idx, row in enumerate(grid):
-            if not isinstance(row, list) or len(row) != N:
+            if not isinstance(row, (list, tuple)) or len(row) != N:
                 raise ValueError(f"Row {r_idx} must have length {N}.")
             for c_idx, val in enumerate(row):
                 if not isinstance(val, int) or isinstance(val, bool) or val < 0 or val > N:
@@ -1357,9 +1376,9 @@ class StephanoConundrum:
 
         if (
             num_cols is None
-            and isinstance(problem, list)
+            and isinstance(problem, (list, tuple))
             and len(problem) > 0
-            and isinstance(problem[0], list)
+            and isinstance(problem[0], (list, tuple))
         ):
             N = self._validate_sudoku_grid(problem)
             fp = f"sudoku_{N}x{N}_mode_{mode}"
@@ -1373,8 +1392,8 @@ class StephanoConundrum:
         if num_cols is not None:
             if not isinstance(num_cols, int) or num_cols <= 0:
                 raise ValueError("num_cols must be a positive integer.")
-            if not isinstance(problem, list):
-                raise ValueError("problem must be a list of rows.")
+            if not isinstance(problem, (list, tuple)):
+                raise ValueError("problem must be a sequence of rows.")
 
             num_rows = len(problem)
             arena_cells = (num_cols + num_rows + 12) * num_rows
