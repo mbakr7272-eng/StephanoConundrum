@@ -1,8 +1,11 @@
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import ctypes
+import glob
+import hashlib
 import json
 import math
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -37,6 +40,12 @@ static inline int atomic_load_int(const volatile int* ptr) {
 
 static inline void atomic_store_int(volatile int* ptr, int val) {
     __atomic_store_n(ptr, val, __ATOMIC_RELAXED);
+}
+
+void trigger_abort(volatile int* ptr) {
+    if (ptr) {
+        __atomic_store_n(ptr, 1, __ATOMIC_SEQ_CST);
+    }
 }
 
 static inline double atomic_load_double(const volatile double* ptr) {
@@ -80,7 +89,8 @@ struct EngineState {
     std::vector<uint64_t> cov_arena;
     std::vector<Cand> cand_arena;
 };
-
+"""
+_CPP_SOURCE += r"""
 bool propagate_ec(EngineState& st, uint64_t* avail, uint64_t* cov, int* cur_sol, int& cur_len, double& cur_cost) {
     int c_words = st.c_words;
     int r_words = st.r_words;
@@ -145,206 +155,255 @@ void finalize_solution_rows(EngineState& st, const uint64_t* cov, const int* cur
         }
     }
 }
-"""
-_CPP_SOURCE += r"""
-void search_cpp(EngineState& st, int depth, const uint64_t* avail_in, const uint64_t* cov_in, int* cur_sol, int cur_len, double cur_cost) {
-    if (atomic_load_int(st.abort_flag)) return;
-    if (st.mode == 2 && cur_cost >= atomic_load_double(st.shared_best_cost)) return;
 
+struct ECFrame {
+    int cur_len;
+    double cur_cost;
+    int cand_idx;
+    int n_cands;
+    bool expanded;
+};
+
+void search_cpp_iterative(EngineState& st, const uint64_t* avail_init, const uint64_t* cov_init) {
     int c_words = st.c_words;
     int r_words = st.r_words;
+    int max_frames = st.num_cols + st.num_rows + 8;
 
-    uint64_t* avail = &st.avail_arena[depth * r_words];
-    uint64_t* cov = &st.cov_arena[depth * c_words];
-    std::memcpy(avail, avail_in, r_words * sizeof(uint64_t));
-    std::memcpy(cov, cov_in, c_words * sizeof(uint64_t));
+    std::vector<ECFrame> stack(max_frames);
+    std::vector<int> cur_sol(st.sol_stride);
 
-    if (!propagate_ec(st, avail, cov, cur_sol, cur_len, cur_cost)) return;
+    int sp = 0;
+    stack[0] = {0, 0.0, 0, 0, false};
+    std::memcpy(&st.avail_arena[0], avail_init, r_words * sizeof(uint64_t));
+    std::memcpy(&st.cov_arena[0], cov_init, c_words * sizeof(uint64_t));
 
-    bool all_cov = true;
-    int best_c = -1;
-    double best_score = 1e18;
-    double rem_lb = 0.0;
+    while (sp >= 0) {
+        if (atomic_load_int(st.abort_flag)) return;
 
-    for (int cw = 0; cw < c_words; ++cw) {
-        uint64_t rem = (~cov[cw]) & st.primary_mask[cw];
-        if (rem) all_cov = false;
-        while (rem) {
-            int bit = ctz64(rem);
-            rem &= (rem - 1ULL);
-            int c_idx = (cw << 6) + bit;
+        ECFrame& fr = stack[sp];
+        uint64_t* avail = &st.avail_arena[sp * r_words];
+        uint64_t* cov = &st.cov_arena[sp * c_words];
+        Cand* cands = &st.cand_arena[sp * st.num_rows];
 
-            int cnt = 0;
-            double dyn_min_uc = 1e18;
-            const uint64_t* col_ptr = &st.col_rows[c_idx * r_words];
-
-            for (int rw = 0; rw < r_words; ++rw) {
-                uint64_t v = avail[rw] & col_ptr[rw];
-                if (v) {
-                    cnt += popcnt64(v);
-                    if (st.mode == 2) {
-                        while (v) {
-                            int rb = ctz64(v);
-                            v &= (v - 1ULL);
-                            int r_id = (rw << 6) + rb;
-                            double uc = st.row_unit_cost[r_id];
-                            if (st.cover_mode == 1) {
-                                int uncov_cnt = 0;
-                                const uint64_t* rc_ptr = &st.row_cols[r_id * c_words];
-                                for (int k = 0; k < c_words; ++k) {
-                                    uncov_cnt += popcnt64(rc_ptr[k] & ~cov[k] & st.primary_mask[k]);
-                                }
-                                if (uncov_cnt > 0) uc = st.row_cost[r_id] / (double)uncov_cnt;
-                            }
-                            if (uc < dyn_min_uc) dyn_min_uc = uc;
-                        }
-                    }
-                }
+        if (!fr.expanded) {
+            if (st.mode == 2 && fr.cur_cost >= atomic_load_double(st.shared_best_cost)) {
+                sp--;
+                continue;
             }
-            if (cnt == 0) return;
-            if (st.mode == 2) rem_lb += dyn_min_uc;
 
-            double score = (st.strategy == 1) ? (cnt - st.col_w[c_idx] * 0.001) : (double)cnt;
-            if (score < best_score) {
-                best_score = score;
-                best_c = c_idx;
+            int len = fr.cur_len;
+            double cost = fr.cur_cost;
+            if (!propagate_ec(st, avail, cov, cur_sol.data(), len, cost)) {
+                sp--;
+                continue;
             }
-        }
-    }
-
-    if (st.mode == 2 && !all_cov && (cur_cost + rem_lb) >= (atomic_load_double(st.shared_best_cost) - 1e-9)) return;
-
-    if (all_cov) {
-        st.sol_count++;
-        std::vector<int> full_sol;
-        finalize_solution_rows(st, cov, cur_sol, cur_len, full_sol);
-        int full_len = std::min((int)full_sol.size(), st.sol_stride);
-
-        if (st.mode == 0) {
-            std::memcpy(st.best_sol.data(), full_sol.data(), full_len * sizeof(int));
-            st.best_sol_len = full_len;
-            st.local_best_cost = cur_cost;
-            atomic_store_int(st.abort_flag, 1);
-        } else if (st.mode == 1) {
-            if (st.sol_count <= st.max_solutions && st.all_sols_out) {
-                std::memcpy(st.all_sols_out + (st.sol_count - 1) * st.sol_stride, full_sol.data(), full_len * sizeof(int));
-                st.all_sol_lens[st.sol_count - 1] = full_len;
-            }
-            if (st.sol_count >= st.max_solutions) atomic_store_int(st.abort_flag, 1);
-        } else if (st.mode == 2 && cur_cost < atomic_load_double(st.shared_best_cost)) {
-            update_atomic_min(st.shared_best_cost, cur_cost);
-            st.local_best_cost = cur_cost;
-            std::memcpy(st.best_sol.data(), full_sol.data(), full_len * sizeof(int));
-            st.best_sol_len = full_len;
-        }
-        return;
-    }
-
-    Cand* cands = &st.cand_arena[depth * st.num_rows];
-    int n_cands = 0;
-    const uint64_t* best_col_ptr = &st.col_rows[best_c * r_words];
-
-    for (int rw = 0; rw < r_words; ++rw) {
-        uint64_t v = avail[rw] & best_col_ptr[rw];
-        while (v) {
-            int bit = ctz64(v);
-            v &= (v - 1ULL);
-            int r_idx = (rw << 6) + bit;
-            double key = 0.0;
-            if (st.mode == 2) {
-                if (st.cover_mode == 1) {
-                    int uncov_cnt = 0;
-                    const uint64_t* rc_ptr = &st.row_cols[r_idx * c_words];
-                    for (int k = 0; k < c_words; ++k) {
-                        uncov_cnt += popcnt64(rc_ptr[k] & ~cov[k] & st.primary_mask[k]);
-                    }
-                    if (uncov_cnt == 0) {
-                        avail[r_idx >> 6] &= ~(1ULL << (r_idx & 63));
-                        continue;
-                    }
-                    key = st.row_cost[r_idx] / (double)uncov_cnt;
-                } else {
-                    key = st.row_unit_cost[r_idx];
-                }
-            } else if (st.strategy == 0) {
-                int imp = 0;
-                const uint64_t* r_conf_ptr = &st.row_conf[r_idx * r_words];
-                for (int k = 0; k < r_words; ++k) imp += popcnt64(avail[k] & r_conf_ptr[k]);
-                key = (st.cover_mode == 0) ? (imp * 10000.0 + st.row_static_w[r_idx]) : (-imp * 10000.0 + st.row_static_w[r_idx]);
-            } else {
-                key = st.row_static_w[r_idx];
-            }
-            cands[n_cands++] = {key, r_idx};
-        }
-    }
-
-    if (st.cover_mode == 1 && st.mode == 2 && n_cands > 1) {
-        int filtered = 0;
-        for (int i = 0; i < n_cands; ++i) {
-            int ri = cands[i].r_idx;
-            const uint64_t* cols_i = &st.row_cols[ri * c_words];
-            double cost_i = st.row_cost[ri];
-            bool dominated = false;
-            for (int j = 0; j < n_cands; ++j) {
-                if (i == j) continue;
-                int rj = cands[j].r_idx;
-                double cost_j = st.row_cost[rj];
-                if (cost_i < cost_j - 1e-12) continue;
-                const uint64_t* cols_j = &st.row_cols[rj * c_words];
-                bool is_subset = true;
-                bool is_equal = true;
-                for (int k = 0; k < c_words; ++k) {
-                    uint64_t eff_i = cols_i[k] & ~cov[k] & st.primary_mask[k];
-                    uint64_t eff_j = cols_j[k] & ~cov[k] & st.primary_mask[k];
-                    if ((eff_i & eff_j) != eff_i) { is_subset = false; break; }
-                    if (eff_i != eff_j) is_equal = false;
-                }
-                if (is_subset) {
-                    if (cost_i > cost_j + 1e-12 || !is_equal || ri > rj) {
-                        dominated = true;
-                        break;
-                    }
-                }
-            }
-            if (!dominated) {
-                cands[filtered++] = cands[i];
-            } else {
-                avail[ri >> 6] &= ~(1ULL << (ri & 63));
-            }
-        }
-        n_cands = filtered;
-    }
-
-    std::sort(cands, cands + n_cands, [](const Cand& a, const Cand& b) { return a.key < b.key; });
+            fr.cur_len = len;
+            fr.cur_cost = cost;
 """
 _CPP_SOURCE += r"""
-    uint64_t* nxt_avail = &st.avail_arena[(depth + 1) * r_words];
-    uint64_t* nxt_cov = &st.cov_arena[(depth + 1) * c_words];
+            bool all_cov = true;
+            int best_c = -1;
+            double best_score = 1e18;
+            double rem_lb = 0.0;
+            bool dead_end = false;
 
-    for (int i = 0; i < n_cands; ++i) {
-        if (atomic_load_int(st.abort_flag)) return;
-        int r_idx = cands[i].r_idx;
-        if (st.mode == 2 && (cur_cost + st.row_cost[r_idx]) >= (atomic_load_double(st.shared_best_cost) - 1e-9)) {
-            if (st.cover_mode == 1) avail[r_idx >> 6] &= ~(1ULL << (r_idx & 63));
-            continue;
-        }
-        st.nodes++;
-        const uint64_t* r_cols_ptr = &st.row_cols[r_idx * c_words];
-        for (int k = 0; k < c_words; ++k) nxt_cov[k] = cov[k] | r_cols_ptr[k];
+            for (int cw = 0; cw < c_words; ++cw) {
+                uint64_t rem = (~cov[cw]) & st.primary_mask[cw];
+                if (rem) all_cov = false;
+                while (rem) {
+                    int bit = ctz64(rem);
+                    rem &= (rem - 1ULL);
+                    int c_idx = (cw << 6) + bit;
 
-        if (st.cover_mode == 0) {
-            const uint64_t* r_conf_ptr = &st.row_conf[r_idx * r_words];
-            for (int k = 0; k < r_words; ++k) nxt_avail[k] = avail[k] & ~r_conf_ptr[k];
+                    int cnt = 0;
+                    double dyn_min_uc = 1e18;
+                    const uint64_t* col_ptr = &st.col_rows[c_idx * r_words];
+
+                    for (int rw = 0; rw < r_words; ++rw) {
+                        uint64_t v = avail[rw] & col_ptr[rw];
+                        if (v) {
+                            cnt += popcnt64(v);
+                            if (st.mode == 2) {
+                                while (v) {
+                                    int rb = ctz64(v);
+                                    v &= (v - 1ULL);
+                                    int r_id = (rw << 6) + rb;
+                                    double uc = st.row_unit_cost[r_id];
+                                    if (st.cover_mode == 1) {
+                                        int uncov_cnt = 0;
+                                        const uint64_t* rc_ptr = &st.row_cols[r_id * c_words];
+                                        for (int k = 0; k < c_words; ++k) {
+                                            uncov_cnt += popcnt64(rc_ptr[k] & ~cov[k] & st.primary_mask[k]);
+                                        }
+                                        if (uncov_cnt > 0) uc = st.row_cost[r_id] / (double)uncov_cnt;
+                                    }
+                                    if (uc < dyn_min_uc) dyn_min_uc = uc;
+                                }
+                            }
+                        }
+                    }
+                    if (cnt == 0) { dead_end = true; break; }
+                    if (st.mode == 2) rem_lb += dyn_min_uc;
+
+                    double score = (st.strategy == 1) ? (cnt - st.col_w[c_idx] * 0.001) : (double)cnt;
+                    if (score < best_score) {
+                        best_score = score;
+                        best_c = c_idx;
+                    }
+                }
+                if (dead_end) break;
+            }
+
+            if (dead_end || (st.mode == 2 && !all_cov && (fr.cur_cost + rem_lb) >= (atomic_load_double(st.shared_best_cost) - 1e-9))) {
+                sp--;
+                continue;
+            }
+
+            if (all_cov) {
+                st.sol_count++;
+                std::vector<int> full_sol;
+                finalize_solution_rows(st, cov, cur_sol.data(), fr.cur_len, full_sol);
+                int full_len = std::min((int)full_sol.size(), st.sol_stride);
+
+                if (st.mode == 0) {
+                    std::memcpy(st.best_sol.data(), full_sol.data(), full_len * sizeof(int));
+                    st.best_sol_len = full_len;
+                    st.local_best_cost = fr.cur_cost;
+                    atomic_store_int(st.abort_flag, 1);
+                } else if (st.mode == 1) {
+                    if (st.sol_count <= st.max_solutions && st.all_sols_out) {
+                        std::memcpy(st.all_sols_out + (st.sol_count - 1) * st.sol_stride, full_sol.data(), full_len * sizeof(int));
+                        st.all_sol_lens[st.sol_count - 1] = full_len;
+                    }
+                    if (st.sol_count >= st.max_solutions) atomic_store_int(st.abort_flag, 1);
+                } else if (st.mode == 2 && fr.cur_cost < atomic_load_double(st.shared_best_cost)) {
+                    update_atomic_min(st.shared_best_cost, fr.cur_cost);
+                    st.local_best_cost = fr.cur_cost;
+                    std::memcpy(st.best_sol.data(), full_sol.data(), full_len * sizeof(int));
+                    st.best_sol_len = full_len;
+                }
+                sp--;
+                continue;
+            }
+
+            int n_cands = 0;
+            const uint64_t* best_col_ptr = &st.col_rows[best_c * r_words];
+
+            for (int rw = 0; rw < r_words; ++rw) {
+                uint64_t v = avail[rw] & best_col_ptr[rw];
+                while (v) {
+                    int bit = ctz64(v);
+                    v &= (v - 1ULL);
+                    int r_idx = (rw << 6) + bit;
+                    double key = 0.0;
+                    if (st.mode == 2) {
+                        if (st.cover_mode == 1) {
+                            int uncov_cnt = 0;
+                            const uint64_t* rc_ptr = &st.row_cols[r_idx * c_words];
+                            for (int k = 0; k < c_words; ++k) {
+                                uncov_cnt += popcnt64(rc_ptr[k] & ~cov[k] & st.primary_mask[k]);
+                            }
+                            if (uncov_cnt == 0) {
+                                avail[r_idx >> 6] &= ~(1ULL << (r_idx & 63));
+                                continue;
+                            }
+                            key = st.row_cost[r_idx] / (double)uncov_cnt;
+                        } else {
+                            key = st.row_unit_cost[r_idx];
+                        }
+                    } else if (st.strategy == 0) {
+                        int imp = 0;
+                        const uint64_t* r_conf_ptr = &st.row_conf[r_idx * r_words];
+                        for (int k = 0; k < r_words; ++k) imp += popcnt64(avail[k] & r_conf_ptr[k]);
+                        key = (st.cover_mode == 0) ? (imp * 10000.0 + st.row_static_w[r_idx]) : (-imp * 10000.0 + st.row_static_w[r_idx]);
+                    } else {
+                        key = st.row_static_w[r_idx];
+                    }
+                    cands[n_cands++] = {key, r_idx};
+                }
+            }
+"""
+_CPP_SOURCE += r"""
+            if (st.cover_mode == 1 && st.mode == 2 && n_cands > 1) {
+                int filtered = 0;
+                for (int i = 0; i < n_cands; ++i) {
+                    int ri = cands[i].r_idx;
+                    const uint64_t* cols_i = &st.row_cols[ri * c_words];
+                    double cost_i = st.row_cost[ri];
+                    bool dominated = false;
+                    for (int j = 0; j < n_cands; ++j) {
+                        if (i == j) continue;
+                        int rj = cands[j].r_idx;
+                        double cost_j = st.row_cost[rj];
+                        if (cost_i < cost_j - 1e-12) continue;
+                        const uint64_t* cols_j = &st.row_cols[rj * c_words];
+                        bool is_subset = true;
+                        bool is_equal = true;
+                        for (int k = 0; k < c_words; ++k) {
+                            uint64_t eff_i = cols_i[k] & ~cov[k] & st.primary_mask[k];
+                            uint64_t eff_j = cols_j[k] & ~cov[k] & st.primary_mask[k];
+                            if ((eff_i & eff_j) != eff_i) { is_subset = false; break; }
+                            if (eff_i != eff_j) is_equal = false;
+                        }
+                        if (is_subset) {
+                            if (cost_i > cost_j + 1e-12 || !is_equal || ri > rj) {
+                                dominated = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!dominated) {
+                        cands[filtered++] = cands[i];
+                    } else {
+                        avail[ri >> 6] &= ~(1ULL << (ri & 63));
+                    }
+                }
+                n_cands = filtered;
+            }
+
+            std::sort(cands, cands + n_cands, [](const Cand& a, const Cand& b) { return a.key < b.key; });
+            fr.n_cands = n_cands;
+            fr.cand_idx = 0;
+            fr.expanded = true;
         } else {
-            for (int k = 0; k < r_words; ++k) nxt_avail[k] = avail[k];
-            nxt_avail[r_idx >> 6] &= ~(1ULL << (r_idx & 63));
+            if (st.cover_mode == 1 && fr.cand_idx > 0) {
+                int prev_r = cands[fr.cand_idx - 1].r_idx;
+                avail[prev_r >> 6] &= ~(1ULL << (prev_r & 63));
+            }
         }
 
-        cur_sol[cur_len] = r_idx;
-        search_cpp(st, depth + 2, nxt_avail, nxt_cov, cur_sol, cur_len + 1, cur_cost + st.row_cost[r_idx]);
+        bool pushed = false;
+        while (fr.cand_idx < fr.n_cands) {
+            if (atomic_load_int(st.abort_flag)) return;
+            int r_idx = cands[fr.cand_idx++].r_idx;
+            if (st.mode == 2 && (fr.cur_cost + st.row_cost[r_idx]) >= (atomic_load_double(st.shared_best_cost) - 1e-9)) {
+                if (st.cover_mode == 1) avail[r_idx >> 6] &= ~(1ULL << (r_idx & 63));
+                continue;
+            }
 
-        if (st.cover_mode == 1) {
-            avail[r_idx >> 6] &= ~(1ULL << (r_idx & 63));
+            st.nodes++;
+            uint64_t* nxt_avail = &st.avail_arena[(sp + 1) * r_words];
+            uint64_t* nxt_cov = &st.cov_arena[(sp + 1) * c_words];
+            const uint64_t* r_cols_ptr = &st.row_cols[r_idx * c_words];
+            for (int k = 0; k < c_words; ++k) nxt_cov[k] = cov[k] | r_cols_ptr[k];
+
+            if (st.cover_mode == 0) {
+                const uint64_t* r_conf_ptr = &st.row_conf[r_idx * r_words];
+                for (int k = 0; k < r_words; ++k) nxt_avail[k] = avail[k] & ~r_conf_ptr[k];
+            } else {
+                for (int k = 0; k < r_words; ++k) nxt_avail[k] = avail[k];
+                nxt_avail[r_idx >> 6] &= ~(1ULL << (r_idx & 63));
+            }
+
+            cur_sol[fr.cur_len] = r_idx;
+            stack[sp + 1] = {fr.cur_len + 1, fr.cur_cost + st.row_cost[r_idx], 0, 0, false};
+            sp++;
+            pushed = true;
+            break;
+        }
+
+        if (!pushed) {
+            sp--;
         }
     }
 }
@@ -389,11 +448,12 @@ void run_cpp_solver(
     st.col_w.assign(num_cols, 1.0); st.best_sol.resize(st.sol_stride);
     st.col_min_cost.assign(num_cols, 1e18);
 
-    int max_depth = (num_cols + num_rows + 4) * 2;
-    st.avail_arena.resize(max_depth * st.r_words, 0ULL);
-    st.cov_arena.resize(max_depth * st.c_words, 0ULL);
-    st.cand_arena.resize(max_depth * num_rows);
-
+    int max_depth = num_cols + num_rows + 12;
+    st.avail_arena.resize((size_t)max_depth * st.r_words, 0ULL);
+    st.cov_arena.resize((size_t)max_depth * st.c_words, 0ULL);
+    st.cand_arena.resize((size_t)max_depth * num_rows);
+"""
+_CPP_SOURCE += r"""
     std::vector<int> col_freq(num_cols, 0);
     std::vector<uint64_t> init_avail(st.r_words, 0ULL);
     for (int r = 0; r < num_rows; ++r) init_avail[r >> 6] |= (1ULL << (r & 63));
@@ -469,8 +529,7 @@ void run_cpp_solver(
     }
 
     std::vector<uint64_t> init_cov(st.c_words, 0ULL);
-    std::vector<int> cur_sol(st.sol_stride);
-    search_cpp(st, 0, init_avail.data(), init_cov.data(), cur_sol.data(), 0, 0.0);
+    search_cpp_iterative(st, init_avail.data(), init_cov.data());
 
     out_stats->solved = (st.sol_count > 0) ? 1 : 0;
     out_stats->solutions_count = st.sol_count;
@@ -481,8 +540,7 @@ void run_cpp_solver(
         std::memcpy(out_best_sol, st.best_sol.data(), st.best_sol_len * sizeof(int));
     }
 }
-"""
-_CPP_SOURCE += r"""
+
 struct BoxRect {
     int r0, c0, h, w;
     int clues;
@@ -561,11 +619,7 @@ void compute_spatial_weights_cpp(int N, const int* grid, std::vector<int>& weigh
         std::stable_sort(list.begin(), list.end(), [](const BoxRect& a, const BoxRect& b) { return a.clues > b.clues; });
     };
 
-    sort_boxes(blue);
-    sort_boxes(red);
-    sort_boxes(cyan);
-    sort_boxes(yellow);
-    sort_boxes(brown);
+    sort_boxes(blue); sort_boxes(red); sort_boxes(cyan); sort_boxes(yellow); sort_boxes(brown);
 
     int c_r0 = std::max(0, half - (B + b_half) / 2);
     double d_center = (double)count_clues(c_r0, c_r0, B + b_half, B + b_half) / (double)((B + b_half) * (B + b_half));
@@ -600,7 +654,8 @@ void compute_spatial_weights_cpp(int N, const int* grid, std::vector<int>& weigh
     std::stable_sort(rem.begin(), rem.end(), [](const BoxRect& a, const BoxRect& b) { return a.clues > b.clues; });
     for (auto& b : rem) add_box(b.r0, b.c0, b.h, b.w);
 }
-
+"""
+_CPP_SOURCE += r"""
 struct TrailEntry {
     int idx;
     uint64_t old_val;
@@ -648,8 +703,7 @@ inline void mark_cell_dirty(SudokuCppState& st, int cell_idx) {
     st.dirty_units[u1 >> 6] |= (1ULL << (u1 & 63));
     st.dirty_units[u2 >> 6] |= (1ULL << (u2 & 63));
 }
-"""
-_CPP_SOURCE += r"""
+
 inline void sdk_undo(SudokuCppState& st, size_t saved_len) {
     while (st.trail.size() > saved_len) {
         TrailEntry e = st.trail.back();
@@ -783,86 +837,124 @@ bool sdk_propagate(SudokuCppState& st) {
     }
     return true;
 }
-
+"""
+_CPP_SOURCE += r"""
 struct SdkCand {
     int impact;
     uint64_t bit;
 };
 
-bool sdk_search(SudokuCppState& st) {
-    if (atomic_load_int(st.abort_flag) || st.hit_restart) return false;
-    if (!sdk_propagate(st)) return false;
+struct SdkFrame {
+    int best_i;
+    size_t trail_mark;
+    int cand_idx;
+    int n_cands;
+    SdkCand cands[64];
+    bool expanded;
+};
 
-    int best_i = -1;
-    double best_primary = 1e18;
-    int best_secondary = 1000000000;
-    bool use_wdeg = (st.N == 9) ? (st.conflicts >= 1) : (st.conflicts >= st.threshold);
+void sdk_search_iterative(SudokuCppState& st) {
+    std::vector<SdkFrame> stack(st.SIZE + 4);
+    int sp = 0;
+    stack[0].expanded = false;
+
+    bool use_wdeg_base = (st.N == 9);
     bool use_jitter = (st.restart_count > 0);
 
-    for (int i = 0; i < st.SIZE; ++i) {
-        uint64_t m = st.board[i];
-        if (m & (m - 1ULL)) {
-            int cnt = popcnt64(m);
-            int sp = use_jitter ? (int)(st.next_rand() & 1023ULL) : st.spatial_w[i];
-            double pri = use_wdeg
-                ? ((double)cnt / (st.unit_w[st.cell_u0[i]] + st.unit_w[st.cell_u1[i]] + st.unit_w[st.cell_u2[i]]))
-                : (double)cnt;
-            if (pri < best_primary - 1e-12 || (std::abs(pri - best_primary) <= 1e-12 && sp < best_secondary)) {
-                best_primary = pri;
-                best_secondary = sp;
-                best_i = i;
-            }
-        }
-    }
+    while (sp >= 0) {
+        if (atomic_load_int(st.abort_flag) || st.hit_restart) return;
 
-    if (best_i == -1) {
-        if (st.sol_count < st.max_solutions && st.out_sols) {
-            int offset = st.sol_count * st.SIZE;
+        SdkFrame& fr = stack[sp];
+        if (!fr.expanded) {
+            if (!sdk_propagate(st)) {
+                sp--;
+                continue;
+            }
+
+            int best_i = -1;
+            double best_primary = 1e18;
+            int best_secondary = 1000000000;
+            bool use_wdeg = use_wdeg_base ? (st.conflicts >= 1) : (st.conflicts >= st.threshold);
+
             for (int i = 0; i < st.SIZE; ++i) {
-                st.out_sols[offset + i] = ctz64(st.board[i]) + 1;
+                uint64_t m = st.board[i];
+                if (m & (m - 1ULL)) {
+                    int cnt = popcnt64(m);
+                    int sp_w = use_jitter ? (int)(st.next_rand() & 1023ULL) : st.spatial_w[i];
+                    double pri = use_wdeg
+                        ? ((double)cnt / (st.unit_w[st.cell_u0[i]] + st.unit_w[st.cell_u1[i]] + st.unit_w[st.cell_u2[i]]))
+                        : (double)cnt;
+                    if (pri < best_primary - 1e-12 || (std::abs(pri - best_primary) <= 1e-12 && sp_w < best_secondary)) {
+                        best_primary = pri;
+                        best_secondary = sp_w;
+                        best_i = i;
+                    }
+                }
             }
+
+            if (best_i == -1) {
+                if (st.sol_count < st.max_solutions && st.out_sols) {
+                    int offset = st.sol_count * st.SIZE;
+                    for (int i = 0; i < st.SIZE; ++i) {
+                        st.out_sols[offset + i] = ctz64(st.board[i]) + 1;
+                    }
+                }
+                st.sol_count++;
+                if (st.mode == 0 || st.sol_count >= st.max_solutions) {
+                    atomic_store_int(st.abort_flag, 1);
+                    return;
+                }
+                sp--;
+                continue;
+            }
+
+            fr.best_i = best_i;
+            fr.n_cands = 0;
+            fr.cand_idx = 0;
+            uint64_t mask = st.board[best_i];
+            const auto& cell_peers = st.peers[best_i];
+
+            while (mask) {
+                uint64_t bit = mask & -mask;
+                mask ^= bit;
+                int imp = 0;
+                for (int p : cell_peers) {
+                    if (st.board[p] & bit) imp++;
+                }
+                int sc = use_jitter ? (imp * 8 + (int)(st.next_rand() & 7ULL)) : imp;
+                fr.cands[fr.n_cands++] = {sc, bit};
+            }
+
+            std::sort(fr.cands, fr.cands + fr.n_cands, [](const SdkCand& a, const SdkCand& b) {
+                return a.impact < b.impact;
+            });
+            fr.expanded = true;
+        } else {
+            sdk_undo(st, fr.trail_mark);
         }
-        st.sol_count++;
-        if (st.mode == 0 || st.sol_count >= st.max_solutions) {
-            atomic_store_int(st.abort_flag, 1);
-            return true;
+
+        bool pushed = false;
+        while (fr.cand_idx < fr.n_cands) {
+            if (atomic_load_int(st.abort_flag) || st.hit_restart) return;
+            uint64_t bit = fr.cands[fr.cand_idx++].bit;
+            fr.trail_mark = st.trail.size();
+            st.dirty_units[0] = st.dirty_units[1] = st.dirty_units[2] = st.dirty_units[3] = 0ULL;
+
+            if (sdk_assign(st, fr.best_i, bit)) {
+                stack[sp + 1].expanded = false;
+                sp++;
+                pushed = true;
+                break;
+            }
+            sdk_undo(st, fr.trail_mark);
         }
-        return false;
+
+        if (!pushed) {
+            sp--;
+        }
     }
-
-    SdkCand cands[64];
-    int n_cands = 0;
-    uint64_t mask = st.board[best_i];
-    const auto& cell_peers = st.peers[best_i];
-
-    while (mask) {
-        uint64_t bit = mask & -mask;
-        mask ^= bit;
-        int imp = 0;
-        for (int p : cell_peers) {
-            if (st.board[p] & bit) imp++;
-        }
-        int sc = use_jitter ? (imp * 8 + (int)(st.next_rand() & 7ULL)) : imp;
-        cands[n_cands++] = {sc, bit};
-    }
-
-    std::sort(cands, cands + n_cands, [](const SdkCand& a, const SdkCand& b) {
-        return a.impact < b.impact;
-    });
-
-    for (int k = 0; k < n_cands; ++k) {
-        if (atomic_load_int(st.abort_flag) || st.hit_restart) return false;
-        size_t mark = st.trail.size();
-        st.dirty_units[0] = st.dirty_units[1] = st.dirty_units[2] = st.dirty_units[3] = 0ULL;
-        if (sdk_assign(st, best_i, cands[k].bit) && sdk_search(st)) {
-            return true;
-        }
-        sdk_undo(st, mark);
-    }
-    return false;
 }
-"""
-_CPP_SOURCE += r"""
+
 void run_cpp_sudoku(
     int N, const int* raw_grid, const int* spatial_weights_in,
     int mode, int max_solutions, int threshold,
@@ -870,29 +962,20 @@ void run_cpp_sudoku(
 ) {
     int B = (int)std::round(std::sqrt((double)N));
     if (N < 1 || N > 64 || B * B != N) {
-        out_stats->solved = 0;
-        out_stats->solutions_count = 0;
-        out_stats->nodes = 0;
-        out_stats->best_cost = 0.0;
+        out_stats->solved = 0; out_stats->solutions_count = 0;
+        out_stats->nodes = 0; out_stats->best_cost = 0.0;
         return;
     }
 
     SudokuCppState st;
-    st.N = N;
-    st.B = B;
-    st.SIZE = N * N;
-    st.mode = mode;
-    st.max_solutions = max_solutions;
-    st.threshold = threshold;
+    st.N = N; st.B = B; st.SIZE = N * N; st.mode = mode;
+    st.max_solutions = max_solutions; st.threshold = threshold;
     st.restart_count = 0;
     st.rng_state = 0x9E3779B97F4A7C15ULL ^ (uint64_t)threshold;
     st.ALL_MASK = (N == 64) ? ~0ULL : ((1ULL << N) - 1ULL);
     st.use_naked_pairs = (N >= 9 && N <= 64);
-    st.nodes = 0;
-    st.conflicts = 0;
-    st.sol_count = 0;
-    st.out_sols = out_sols;
-    st.abort_flag = abort_flag;
+    st.nodes = 0; st.conflicts = 0; st.sol_count = 0;
+    st.out_sols = out_sols; st.abort_flag = abort_flag;
 
     if (spatial_weights_in != nullptr) {
         st.spatial_w.assign(spatial_weights_in, spatial_weights_in + st.SIZE);
@@ -901,11 +984,8 @@ void run_cpp_sudoku(
     }
 
     int total_units = 3 * N;
-    st.units.resize(total_units);
-    st.unit_w.assign(total_units, 1.0);
-    st.cell_u0.resize(st.SIZE);
-    st.cell_u1.resize(st.SIZE);
-    st.cell_u2.resize(st.SIZE);
+    st.units.resize(total_units); st.unit_w.assign(total_units, 1.0);
+    st.cell_u0.resize(st.SIZE); st.cell_u1.resize(st.SIZE); st.cell_u2.resize(st.SIZE);
     st.peers.resize(st.SIZE);
 
     for (int r = 0; r < N; ++r) {
@@ -928,9 +1008,7 @@ void run_cpp_sudoku(
     for (int i = 0; i < st.SIZE; ++i) {
         int r = i / N, c = i % N;
         int br = r / st.B, bc = c / st.B;
-        st.cell_u0[i] = r;
-        st.cell_u1[i] = N + c;
-        st.cell_u2[i] = 2 * N + br * st.B + bc;
+        st.cell_u0[i] = r; st.cell_u1[i] = N + c; st.cell_u2[i] = 2 * N + br * st.B + bc;
 
         std::vector<int> p;
         for (int k = 0; k < N; ++k) {
@@ -963,22 +1041,14 @@ void run_cpp_sudoku(
         bool valid_init = true;
         for (int i = 0; i < st.SIZE; ++i) {
             int val = raw_grid[i];
-            if (val < 0 || val > N) {
-                valid_init = false;
-                break;
-            }
+            if (val < 0 || val > N) { valid_init = false; break; }
             if (val != 0) {
-                if (!sdk_assign(st, i, 1ULL << (val - 1))) {
-                    valid_init = false;
-                    break;
-                }
+                if (!sdk_assign(st, i, 1ULL << (val - 1))) { valid_init = false; break; }
             }
         }
 
         if (!valid_init) break;
-
-        sdk_search(st);
-
+        sdk_search_iterative(st);
         if (!st.hit_restart || mode != 0) break;
 
         for (double& w : st.unit_w) w = 1.0 + (w - 1.0) * 0.85;
@@ -994,12 +1064,12 @@ void run_cpp_sudoku(
 
 void run_cpp_sudoku_batch(
     int N, int num_puzzles, const int* batch_grids, int threshold,
-    int num_threads, int* out_solved_count, long long* out_total_nodes, int* out_batch_sols
+    int num_threads, volatile int* global_abort_flag,
+    int* out_solved_count, long long* out_total_nodes, int* out_batch_sols
 ) {
     int B = (int)std::round(std::sqrt((double)N));
     if (N < 1 || N > 64 || B * B != N || num_puzzles <= 0) {
-        *out_solved_count = 0;
-        *out_total_nodes = 0;
+        *out_solved_count = 0; *out_total_nodes = 0;
         return;
     }
 
@@ -1013,15 +1083,14 @@ void run_cpp_sudoku_batch(
 
     for (int t = 0; t < workers; ++t) {
         pool.emplace_back([&]() {
-            while (true) {
+            while (!atomic_load_int(global_abort_flag)) {
                 int idx = next_idx.fetch_add(1);
                 if (idx >= num_puzzles) break;
-                volatile int local_abort = 0;
                 SolveStats stats;
                 int* sol_ptr = out_batch_sols ? (out_batch_sols + idx * SIZE) : nullptr;
                 run_cpp_sudoku(
                     N, batch_grids + idx * SIZE, nullptr,
-                    0, 1, threshold, &local_abort, &stats, sol_ptr
+                    0, 1, threshold, global_abort_flag, &stats, sol_ptr
                 );
                 if (stats.solved) total_solved.fetch_add(1);
                 total_nodes.fetch_add(stats.nodes);
@@ -1036,6 +1105,17 @@ void run_cpp_sudoku_batch(
 
 }
 """
+def _get_storage_dir():
+    data_dir = os.path.join(os.path.expanduser("~"), ".stephano_conundrum")
+    try:
+        os.makedirs(data_dir, exist_ok=True)
+        test_file = os.path.join(data_dir, ".write_test")
+        with open(test_file, "w") as f:
+            f.write("ok")
+        os.remove(test_file)
+        return data_dir
+    except Exception:
+        return tempfile.gettempdir()
 
 class _SolveStats(ctypes.Structure):
     _fields_ = [
@@ -1044,30 +1124,66 @@ class _SolveStats(ctypes.Structure):
         ("nodes", ctypes.c_longlong),
         ("best_cost", ctypes.c_double),
     ]
-def _load_cpp_lib():
-    tmp_dir = tempfile.gettempdir()
-    so_path = os.path.join(tmp_dir, "stephano_conundrum_core_v13_1.so")
-    if not os.path.exists(so_path):
-        unique_id = f"{os.getpid()}_{uuid.uuid4().hex[:8]}"
-        cpp_tmp = os.path.join(tmp_dir, f"stephano_core_{unique_id}.cpp")
-        so_tmp = os.path.join(tmp_dir, f"stephano_core_{unique_id}.so")
-        try:
-            with open(cpp_tmp, "w", encoding="utf-8") as f:
-                f.write(_CPP_SOURCE)
-            subprocess.run(
-                ["g++", "-O3", "-march=native", "-std=c++17", "-pthread", "-shared", "-fPIC", cpp_tmp, "-o", so_tmp],
-                check=True,
-            )
-            os.replace(so_tmp, so_path)
-        finally:
-            for p in (cpp_tmp, so_tmp):
-                if os.path.exists(p):
-                    try:
-                        os.remove(p)
-                    except OSError:
-                        pass
 
-    lib = ctypes.CDLL(so_path)
+def _compile_and_load(lib_path):
+    if shutil.which("g++") is None:
+        raise RuntimeError(
+            "C++ compiler 'g++' was not found in system PATH. "
+            "Please install g++ (e.g., 'sudo apt install g++' or MinGW on Windows) to compile the native core."
+        )
+
+    base_dir = os.path.dirname(lib_path)
+    ext = ".dll" if os.name == "nt" else ".so"
+    unique_id = f"{os.getpid()}_{uuid.uuid4().hex[:8]}"
+    cpp_tmp = os.path.join(base_dir, f"stephano_core_{unique_id}.cpp")
+    lib_tmp = os.path.join(base_dir, f"stephano_core_{unique_id}{ext}")
+
+    try:
+        with open(cpp_tmp, "w", encoding="utf-8") as f:
+            f.write(_CPP_SOURCE)
+        cmd = ["g++", "-O3", "-march=native", "-std=c++17", "-pthread", "-shared"]
+        if os.name != "nt":
+            cmd.append("-fPIC")
+        cmd.extend([cpp_tmp, "-o", lib_tmp])
+        subprocess.run(cmd, check=True)
+        os.replace(lib_tmp, lib_path)
+    finally:
+        for p in (cpp_tmp, lib_tmp):
+            if os.path.exists(p):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+    return ctypes.CDLL(lib_path)
+
+def _load_cpp_lib():
+    storage_dir = _get_storage_dir()
+    ext = ".dll" if os.name == "nt" else ".so"
+    src_hash = hashlib.sha256(_CPP_SOURCE.encode("utf-8")).hexdigest()[:16]
+    lib_path = os.path.join(storage_dir, f"stephano_core_v13_2_{src_hash}{ext}")
+
+    lib = None
+    if os.path.exists(lib_path):
+        try:
+            lib = ctypes.CDLL(lib_path)
+        except OSError:
+            try:
+                os.remove(lib_path)
+            except OSError:
+                pass
+            lib = None
+
+    if lib is None:
+        lib = _compile_and_load(lib_path)
+
+    for old_bin in glob.glob(os.path.join(storage_dir, f"stephano_core_v13_*{ext}")):
+        if old_bin != lib_path:
+            try:
+                os.remove(old_bin)
+            except OSError:
+                pass
+
+    lib.trigger_abort.argtypes = [ctypes.POINTER(ctypes.c_int)]
     lib.run_cpp_solver.argtypes = [
         ctypes.c_int, ctypes.c_int,
         ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
@@ -1095,6 +1211,7 @@ def _load_cpp_lib():
         ctypes.c_int,
         ctypes.c_int,
         ctypes.POINTER(ctypes.c_int),
+        ctypes.POINTER(ctypes.c_int),
         ctypes.POINTER(ctypes.c_longlong),
         ctypes.POINTER(ctypes.c_int),
     ]
@@ -1102,22 +1219,43 @@ def _load_cpp_lib():
 
 _CPP_LIB = _load_cpp_lib()
 
+class _FileLock:
+    """Cross-Platform OS-level file lock to prevent multi-process JSON corruption."""
+    def __init__(self, lock_path):
+        self.lock_path = lock_path
+        self.fp = None
+
+    def __enter__(self):
+        self.fp = open(self.lock_path, "w")
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(self.fp.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(self.fp.fileno(), fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        if self.fp:
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(self.fp.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(self.fp.fileno(), fcntl.LOCK_UN)
+            self.fp.close()
 class BanditLearner:
     """
-    Self-Learning AI Layer (UCB1 Multi-Armed Bandit with Persistent JSON Memory).
+    Self-Learning AI Layer (Discounted UCB1 Multi-Armed Bandit with Process-Safe Persistent Memory).
     """
-    def __init__(self, memory_file="stephano_brain.json"):
-        data_dir = os.path.join(os.path.expanduser("~"), ".stephano_conundrum")
-        try:
-            os.makedirs(data_dir, exist_ok=True)
-            self.memory_path = os.path.join(data_dir, memory_file)
-        except Exception:
-            self.memory_path = os.path.join(tempfile.gettempdir(), memory_file)
+    def __init__(self, memory_file="stephano_brain.json", discount=0.95):
+        self.memory_path = os.path.join(_get_storage_dir(), memory_file)
+        self.lock_path = self.memory_path + ".lock"
+        self.discount = discount
+        self._thread_lock = threading.Lock()
+        self.memory = self._load_unsafe()
 
-        self._lock = threading.Lock()
-        self.memory = self._load()
-
-    def _load(self):
+    def _load_unsafe(self):
         if os.path.exists(self.memory_path):
             try:
                 with open(self.memory_path, "r", encoding="utf-8") as f:
@@ -1126,9 +1264,9 @@ class BanditLearner:
                 pass
         return {}
 
-    def _save(self):
+    def _save_unsafe(self):
         try:
-            tmp_file = f"{self.memory_path}.{os.getpid()}.tmp"
+            tmp_file = f"{self.memory_path}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp"
             with open(tmp_file, "w", encoding="utf-8") as f:
                 json.dump(self.memory, f, indent=2)
             os.replace(tmp_file, self.memory_path)
@@ -1136,39 +1274,53 @@ class BanditLearner:
             pass
 
     def select_arm(self, fingerprint, arms):
-        with self._lock:
+        with self._thread_lock, _FileLock(self.lock_path):
+            self.memory = self._load_unsafe()
             if fingerprint not in self.memory:
                 self.memory[fingerprint] = {
-                    arm: {"pulls": 0, "reward_sum": 0.0} for arm in arms
+                    arm: {"pulls": 0.0, "reward_sum": 0.0} for arm in arms
                 }
+                self._save_unsafe()
             stats = self.memory[fingerprint]
             total_pulls = sum(stats[a]["pulls"] for a in arms)
 
             for arm in arms:
-                if stats[arm]["pulls"] == 0:
+                if stats[arm]["pulls"] < 0.5:
                     return arm
 
             best_arm, best_ucb = None, -1e9
             for arm in arms:
                 pulls = stats[arm]["pulls"]
                 avg_reward = stats[arm]["reward_sum"] / pulls
-                bonus = math.sqrt(2.0 * math.log(total_pulls) / pulls)
+                bonus = math.sqrt(2.0 * math.log(max(1.0, total_pulls)) / pulls)
                 ucb = avg_reward + bonus
                 if ucb > best_ucb:
                     best_ucb, best_arm = ucb, arm
             return best_arm
 
     def update(self, fingerprint, arm, elapsed_time, solved):
-        with self._lock:
+        with self._thread_lock, _FileLock(self.lock_path):
+            self.memory = self._load_unsafe()
+            if fingerprint not in self.memory:
+                self.memory[fingerprint] = {}
+            if arm not in self.memory[fingerprint]:
+                self.memory[fingerprint][arm] = {"pulls": 0.0, "reward_sum": 0.0}
+
+            for a in self.memory[fingerprint]:
+                self.memory[fingerprint][a]["pulls"] *= self.discount
+                self.memory[fingerprint][a]["reward_sum"] *= self.discount
+
             reward = 0.0 if not solved else (1.0 / (1.0 + elapsed_time * 10.0))
-            self.memory[fingerprint][arm]["pulls"] += 1
+            self.memory[fingerprint][arm]["pulls"] += 1.0
             self.memory[fingerprint][arm]["reward_sum"] += reward
-            self._save()
+            self._save_unsafe()
 
 class StephanoConundrum:
     """
-    StephanoConundrum (v13.1) — Hardened Zero-Allocation C++17 Self-Learning Constraint Engine
+    StephanoConundrum (v13.2) — Cloud-Hardened Zero-Recursion C++17 Constraint Engine
     """
+    MAX_ARENA_CANDIDATES = 50_000_000
+
     def __init__(self, time_limit=15.0, memory_file="stephano_brain.json"):
         if time_limit <= 0:
             raise ValueError("time_limit must be greater than 0.")
@@ -1217,6 +1369,7 @@ class StephanoConundrum:
             self.brain.update(fp, chosen_arm, res["time"], res["solved"])
             res["ai_decision"] = f"Bandit Selected '{chosen_arm}' for [{fp}]"
             return res
+
         if num_cols is not None:
             if not isinstance(num_cols, int) or num_cols <= 0:
                 raise ValueError("num_cols must be a positive integer.")
@@ -1224,6 +1377,13 @@ class StephanoConundrum:
                 raise ValueError("problem must be a list of rows.")
 
             num_rows = len(problem)
+            arena_cells = (num_cols + num_rows + 12) * num_rows
+            if arena_cells > self.MAX_ARENA_CANDIDATES:
+                raise MemoryError(
+                    f"Problem dimensions ({num_rows} rows x {num_cols} cols) exceed safe RAM arena limits "
+                    f"({arena_cells:,} > {self.MAX_ARENA_CANDIDATES:,} entries)."
+                )
+
             if row_costs is not None and len(row_costs) != num_rows:
                 raise ValueError(f"row_costs length ({len(row_costs)}) must match number of rows ({num_rows}).")
 
@@ -1245,7 +1405,6 @@ class StephanoConundrum:
             return res
 
         raise ValueError("Invalid problem format.")
-
     def solve_sudoku_batch(self, grids_list, num_threads=None, return_solutions=False):
         t0 = time.time()
         num_puzzles = len(grids_list)
@@ -1266,16 +1425,27 @@ class StephanoConundrum:
         out_sols = (ctypes.c_int * (num_puzzles * SIZE))() if return_solutions else None
         workers = num_threads if num_threads is not None else (os.cpu_count() or 2)
 
-        _CPP_LIB.run_cpp_sudoku_batch(
-            N,
-            num_puzzles,
-            c_batch,
-            3,
-            workers,
-            ctypes.byref(out_solved),
-            ctypes.byref(out_nodes),
-            out_sols,
-        )
+        abort_flag = ctypes.c_int(0)
+        abort_ptr = ctypes.byref(abort_flag)
+        timer = threading.Timer(self.time_limit, lambda: _CPP_LIB.trigger_abort(abort_ptr))
+        timer.daemon = True
+
+        try:
+            timer.start()
+            _CPP_LIB.run_cpp_sudoku_batch(
+                N,
+                num_puzzles,
+                c_batch,
+                3,
+                workers,
+                abort_ptr,
+                ctypes.byref(out_solved),
+                ctypes.byref(out_nodes),
+                out_sols,
+            )
+        finally:
+            timer.cancel()
+
         elapsed = time.time() - t0
         solutions = None
         if return_solutions:
@@ -1287,6 +1457,7 @@ class StephanoConundrum:
         return {
             "solved_count": out_solved.value,
             "total": num_puzzles,
+            "timed_out": bool(abort_flag.value),
             "total_nodes": out_nodes.value,
             "time": elapsed,
             "puzzles_per_sec": out_solved.value / max(1e-7, elapsed),
@@ -1303,9 +1474,10 @@ class StephanoConundrum:
         flat_grid = [raw_grid[r][c] for r in range(N) for c in range(N)]
         c_grid = (ctypes.c_int * SIZE)(*flat_grid)
         abort_flag = ctypes.c_int(0)
+        abort_ptr = ctypes.byref(abort_flag)
 
         rem_time = max(0.05, self.time_limit - (time.time() - t0))
-        timer = threading.Timer(rem_time, lambda: setattr(abort_flag, "value", 1))
+        timer = threading.Timer(rem_time, lambda: _CPP_LIB.trigger_abort(abort_ptr))
         timer.daemon = True
 
         def worker(th):
@@ -1313,7 +1485,7 @@ class StephanoConundrum:
             out_sols = (ctypes.c_int * (eff_max * SIZE))()
             _CPP_LIB.run_cpp_sudoku(
                 N, c_grid, None, mode_id, eff_max, th,
-                ctypes.byref(abort_flag), ctypes.byref(stats), out_sols,
+                abort_ptr, ctypes.byref(stats), out_sols,
             )
             all_grids = []
             if stats.solved:
@@ -1329,6 +1501,7 @@ class StephanoConundrum:
                 "solutions_count": stats.solutions_count,
                 "nodes": stats.nodes,
             }
+
         try:
             timer.start()
             if chosen_arm == "cpp_spatial_portfolio" and mode_id == 0:
@@ -1338,19 +1511,19 @@ class StephanoConundrum:
                     for fut in as_completed(futs):
                         r = fut.result()
                         if r["solved"]:
-                            abort_flag.value = 1
+                            _CPP_LIB.trigger_abort(abort_ptr)
                             winner = r
                             break
                     if winner is None:
                         winner = futs[0].result()
                     winner["time"] = time.time() - t0
-                    winner["engine"] = f"C++17 Spatial Parallel Portfolio ({N}x{N})"
+                    winner["engine"] = f"C++17 Iterative Spatial Portfolio ({N}x{N})"
                     return winner
             else:
                 th = 12 if chosen_arm != "conflict_wdeg_th3" else 3
                 res = worker(th)
                 res["time"] = time.time() - t0
-                res["engine"] = f"C++17 Spatial Sudoku ({N}x{N}, th={th})"
+                res["engine"] = f"C++17 Iterative Spatial Sudoku ({N}x{N}, th={th})"
                 return res
         finally:
             timer.cancel()
@@ -1361,7 +1534,7 @@ class StephanoConundrum:
             return {
                 "solved": False, "solution": None, "all_solutions": None,
                 "solutions_count": 0, "best_cost": None, "nodes": 0,
-                "time": time.time() - t0, "engine": "C++17 Zero-Alloc Arena (Empty Input Guard)",
+                "time": time.time() - t0, "engine": "C++17 Zero-Alloc Iterative Arena (Empty Input Guard)",
             }
 
         mode_id = {"first": 0, "all": 1, "optimal": 2}.get(mode, 0)
@@ -1377,10 +1550,11 @@ class StephanoConundrum:
         c_sizes = (ctypes.c_int * num_rows)(*sizes_list)
         c_costs = (ctypes.c_double * num_rows)(*row_costs) if row_costs is not None else None
         abort_flag = ctypes.c_int(0)
+        abort_ptr = ctypes.byref(abort_flag)
         shared_best_cost = ctypes.c_double(1e18)
 
         rem_time = max(0.05, self.time_limit - (time.time() - t0))
-        timer = threading.Timer(rem_time, lambda: setattr(abort_flag, "value", 1))
+        timer = threading.Timer(rem_time, lambda: _CPP_LIB.trigger_abort(abort_ptr))
         timer.daemon = True
 
         def worker(strat_id):
@@ -1391,7 +1565,7 @@ class StephanoConundrum:
             all_lens = (ctypes.c_int * max_solutions)() if mode_id == 1 else None
             _CPP_LIB.run_cpp_solver(
                 num_cols, num_rows, c_flat, c_sizes, c_costs, mode_id, cover_mode_id,
-                strat_id, max_solutions, ctypes.byref(abort_flag), ctypes.byref(shared_best_cost),
+                strat_id, max_solutions, abort_ptr, ctypes.byref(shared_best_cost),
                 ctypes.byref(stats), best_sol, ctypes.byref(best_len), all_sols, all_lens,
             )
             sol_rows = sorted(best_sol[: best_len.value]) if stats.solved else None
@@ -1415,7 +1589,7 @@ class StephanoConundrum:
                         r = fut.result()
                         results.append(r)
                         if mode_id == 0 and r["solved"]:
-                            abort_flag.value = 1
+                            _CPP_LIB.trigger_abort(abort_ptr)
                             winner = r
                             break
                     if mode_id == 2:
@@ -1428,13 +1602,13 @@ class StephanoConundrum:
                     elif winner is None:
                         winner = results[0]
                     winner["time"] = time.time() - t0
-                    winner["engine"] = f"C++17 Zero-Alloc Arena Parallel Portfolio ({cover_type})"
+                    winner["engine"] = f"C++17 Iterative Arena Parallel Portfolio ({cover_type})"
                     return winner
             else:
                 strat = 1 if chosen_arm == "cpp_fail_first_only" else 0
                 res = worker(strat)
                 res["time"] = time.time() - t0
-                res["engine"] = f"C++17 Zero-Alloc Arena Single-Arm ({cover_type}, strat={strat})"
+                res["engine"] = f"C++17 Iterative Arena Single-Arm ({cover_type}, strat={strat})"
                 return res
         finally:
             timer.cancel()
