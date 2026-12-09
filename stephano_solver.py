@@ -8,6 +8,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 
 _CPP_SOURCE = r"""
 #include <cstdint>
@@ -30,21 +31,31 @@ struct SolveStats {
 static inline int popcnt64(uint64_t x) { return __builtin_popcountll(x); }
 static inline int ctz64(uint64_t x) { return __builtin_ctzll(x); }
 
-static inline void update_atomic_min(std::atomic<double>* target, double val) {
-    double prev = target->load(std::memory_order_relaxed);
-    while (val < prev && !target->compare_exchange_weak(
-        prev, val, std::memory_order_release, std::memory_order_relaxed)) {
-    }
+static inline int atomic_load_int(const volatile int* ptr) {
+    return __atomic_load_n(ptr, __ATOMIC_RELAXED);
 }
 
-// =========================================================================
-// 1. EXACT COVER (==1) & SET COVER (>=1) INDUSTRIAL OPTIMIZATION ENGINE
-// =========================================================================
+static inline void atomic_store_int(volatile int* ptr, int val) {
+    __atomic_store_n(ptr, val, __ATOMIC_RELAXED);
+}
+
+static inline double atomic_load_double(const volatile double* ptr) {
+    double res;
+    __atomic_load(const_cast<double*>(ptr), &res, __ATOMIC_RELAXED);
+    return res;
+}
+
+static inline void update_atomic_min(volatile double* target, double val) {
+    double prev = atomic_load_double(target);
+    while (val < prev && !__atomic_compare_exchange(
+        const_cast<double*>(target), &prev, &val, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+    }
+}
 
 struct Cand { double key; int r_idx; };
 
 struct EngineState {
-    int num_cols, num_rows, mode, cover_mode, strategy, max_solutions;
+    int num_cols, num_rows, mode, cover_mode, strategy, max_solutions, sol_stride;
     int c_words, r_words;
     std::vector<uint64_t> primary_mask;
     std::vector<int> dummy_row_for_col;
@@ -62,16 +73,14 @@ struct EngineState {
     std::vector<int> best_sol;
     int* all_sols_out;
     int* all_sol_lens;
-    std::atomic<int>* abort_flag;
-    std::atomic<double>* shared_best_cost;
+    volatile int* abort_flag;
+    volatile double* shared_best_cost;
 
-    // Pre-allocated Zero-Allocation Depth Arenas
     std::vector<uint64_t> avail_arena;
     std::vector<uint64_t> cov_arena;
     std::vector<Cand> cand_arena;
 };
-"""
-_CPP_SOURCE += r"""
+
 bool propagate_ec(EngineState& st, uint64_t* avail, uint64_t* cov, int* cur_sol, int& cur_len, double& cur_cost) {
     int c_words = st.c_words;
     int r_words = st.r_words;
@@ -104,7 +113,7 @@ bool propagate_ec(EngineState& st, uint64_t* avail, uint64_t* cov, int* cur_sol,
                 if (total_r == 1) {
                     cur_sol[cur_len++] = last_r;
                     cur_cost += st.row_cost[last_r];
-                    if (st.mode == 2 && cur_cost >= st.shared_best_cost->load(std::memory_order_relaxed)) return false;
+                    if (st.mode == 2 && cur_cost >= atomic_load_double(st.shared_best_cost)) return false;
                     const uint64_t* r_cols_ptr = &st.row_cols[last_r * c_words];
                     for (int k = 0; k < c_words; ++k) cov[k] |= r_cols_ptr[k];
                     if (st.cover_mode == 0) {
@@ -136,10 +145,11 @@ void finalize_solution_rows(EngineState& st, const uint64_t* cov, const int* cur
         }
     }
 }
-
+"""
+_CPP_SOURCE += r"""
 void search_cpp(EngineState& st, int depth, const uint64_t* avail_in, const uint64_t* cov_in, int* cur_sol, int cur_len, double cur_cost) {
-    if (st.abort_flag->load(std::memory_order_relaxed)) return;
-    if (st.mode == 2 && cur_cost >= st.shared_best_cost->load(std::memory_order_relaxed)) return;
+    if (atomic_load_int(st.abort_flag)) return;
+    if (st.mode == 2 && cur_cost >= atomic_load_double(st.shared_best_cost)) return;
 
     int c_words = st.c_words;
     int r_words = st.r_words;
@@ -202,26 +212,26 @@ void search_cpp(EngineState& st, int depth, const uint64_t* avail_in, const uint
         }
     }
 
-    if (st.mode == 2 && !all_cov && (cur_cost + rem_lb) >= (st.shared_best_cost->load(std::memory_order_relaxed) - 1e-9)) return;
+    if (st.mode == 2 && !all_cov && (cur_cost + rem_lb) >= (atomic_load_double(st.shared_best_cost) - 1e-9)) return;
 
     if (all_cov) {
         st.sol_count++;
         std::vector<int> full_sol;
         finalize_solution_rows(st, cov, cur_sol, cur_len, full_sol);
-        int full_len = (int)full_sol.size();
+        int full_len = std::min((int)full_sol.size(), st.sol_stride);
 
         if (st.mode == 0) {
             std::memcpy(st.best_sol.data(), full_sol.data(), full_len * sizeof(int));
             st.best_sol_len = full_len;
             st.local_best_cost = cur_cost;
-            st.abort_flag->store(1, std::memory_order_relaxed);
+            atomic_store_int(st.abort_flag, 1);
         } else if (st.mode == 1) {
             if (st.sol_count <= st.max_solutions && st.all_sols_out) {
-                std::memcpy(st.all_sols_out + (st.sol_count - 1) * st.num_cols, full_sol.data(), full_len * sizeof(int));
+                std::memcpy(st.all_sols_out + (st.sol_count - 1) * st.sol_stride, full_sol.data(), full_len * sizeof(int));
                 st.all_sol_lens[st.sol_count - 1] = full_len;
             }
-            if (st.sol_count >= st.max_solutions) st.abort_flag->store(1, std::memory_order_relaxed);
-        } else if (st.mode == 2 && cur_cost < st.shared_best_cost->load(std::memory_order_relaxed)) {
+            if (st.sol_count >= st.max_solutions) atomic_store_int(st.abort_flag, 1);
+        } else if (st.mode == 2 && cur_cost < atomic_load_double(st.shared_best_cost)) {
             update_atomic_min(st.shared_best_cost, cur_cost);
             st.local_best_cost = cur_cost;
             std::memcpy(st.best_sol.data(), full_sol.data(), full_len * sizeof(int));
@@ -229,8 +239,7 @@ void search_cpp(EngineState& st, int depth, const uint64_t* avail_in, const uint
         }
         return;
     }
-"""
-_CPP_SOURCE += r"""
+
     Cand* cands = &st.cand_arena[depth * st.num_rows];
     int n_cands = 0;
     const uint64_t* best_col_ptr = &st.col_rows[best_c * r_words];
@@ -269,7 +278,6 @@ _CPP_SOURCE += r"""
         }
     }
 
-    // Dynamic Dominance Pruning for Set Cover (mode == 2 && cover_mode == 1)
     if (st.cover_mode == 1 && st.mode == 2 && n_cands > 1) {
         int filtered = 0;
         for (int i = 0; i < n_cands; ++i) {
@@ -308,14 +316,15 @@ _CPP_SOURCE += r"""
     }
 
     std::sort(cands, cands + n_cands, [](const Cand& a, const Cand& b) { return a.key < b.key; });
-
+"""
+_CPP_SOURCE += r"""
     uint64_t* nxt_avail = &st.avail_arena[(depth + 1) * r_words];
     uint64_t* nxt_cov = &st.cov_arena[(depth + 1) * c_words];
 
     for (int i = 0; i < n_cands; ++i) {
-        if (st.abort_flag->load(std::memory_order_relaxed)) return;
+        if (atomic_load_int(st.abort_flag)) return;
         int r_idx = cands[i].r_idx;
-        if (st.mode == 2 && (cur_cost + st.row_cost[r_idx]) >= (st.shared_best_cost->load(std::memory_order_relaxed) - 1e-9)) {
+        if (st.mode == 2 && (cur_cost + st.row_cost[r_idx]) >= (atomic_load_double(st.shared_best_cost) - 1e-9)) {
             if (st.cover_mode == 1) avail[r_idx >> 6] &= ~(1ULL << (r_idx & 63));
             continue;
         }
@@ -334,23 +343,31 @@ _CPP_SOURCE += r"""
         cur_sol[cur_len] = r_idx;
         search_cpp(st, depth + 2, nxt_avail, nxt_cov, cur_sol, cur_len + 1, cur_cost + st.row_cost[r_idx]);
 
-        // Binary Branching Symmetry Breaking for Set Cover: permanently exclude r_idx in subsequent siblings
         if (st.cover_mode == 1) {
             avail[r_idx >> 6] &= ~(1ULL << (r_idx & 63));
         }
     }
 }
-"""
-_CPP_SOURCE += r"""
+
 void run_cpp_solver(
     int num_cols, int num_rows, const int* flat_rows, const int* row_sizes,
     const double* row_costs, int mode, int cover_mode, int strategy, int max_solutions,
-    std::atomic<int>* abort_flag, std::atomic<double>* shared_best_cost, SolveStats* out_stats,
+    volatile int* abort_flag, volatile double* shared_best_cost, SolveStats* out_stats,
     int* out_best_sol, int* out_best_len, int* out_all_sols, int* out_all_lens
 ) {
+    if (num_cols <= 0 || num_rows <= 0) {
+        out_stats->solved = 0;
+        out_stats->solutions_count = 0;
+        out_stats->nodes = 0;
+        out_stats->best_cost = -1.0;
+        *out_best_len = 0;
+        return;
+    }
+
     EngineState st;
     st.num_cols = num_cols; st.num_rows = num_rows; st.mode = mode;
     st.cover_mode = cover_mode; st.strategy = strategy; st.max_solutions = max_solutions;
+    st.sol_stride = num_cols + num_rows;
     st.c_words = (num_cols + 63) >> 6; st.r_words = (num_rows + 63) >> 6;
     st.nodes = 0; st.conflicts = 0; st.sol_count = 0; st.best_sol_len = 0;
     st.local_best_cost = 1e18; st.all_sols_out = out_all_sols;
@@ -369,7 +386,7 @@ void run_cpp_solver(
     st.row_cost.resize(num_rows);
     st.row_unit_cost.resize(num_rows);
     st.row_static_w.assign(num_rows, 0);
-    st.col_w.assign(num_cols, 1.0); st.best_sol.resize(num_cols);
+    st.col_w.assign(num_cols, 1.0); st.best_sol.resize(st.sol_stride);
     st.col_min_cost.assign(num_cols, 1e18);
 
     int max_depth = (num_cols + num_rows + 4) * 2;
@@ -387,9 +404,11 @@ void run_cpp_solver(
         st.row_cost[r] = rc;
         double avg_c_cost = rc / (double)std::max(1, row_sizes[r]);
         st.row_unit_cost[r] = avg_c_cost;
-        int first_c = (row_sizes[r] > 0) ? flat_rows[pos] : -1;
+        int first_c = -1;
         for (int k = 0; k < row_sizes[r]; ++k) {
             int c = flat_rows[pos++];
+            if (c < 0 || c >= num_cols) continue;
+            if (first_c == -1) first_c = c;
             st.row_cols[r * st.c_words + (c >> 6)] |= (1ULL << (c & 63));
             st.col_rows[c * st.r_words + (r >> 6)] |= (1ULL << (r & 63));
             col_freq[c]++;
@@ -402,7 +421,6 @@ void run_cpp_solver(
         }
     }
 
-    // Static Dominance Preprocessing for Set Cover (mode == 2 && cover_mode == 1)
     if (cover_mode == 1 && mode == 2) {
         for (int i = 0; i < num_rows; ++i) {
             if (row_sizes[i] == 0) {
@@ -439,6 +457,7 @@ void run_cpp_solver(
         int w = 0;
         for (int k = 0; k < row_sizes[r]; ++k) {
             int c = flat_rows[pos++];
+            if (c < 0 || c >= num_cols) continue;
             w += col_freq[c];
             if (cover_mode == 0) {
                 uint64_t* r_conf_ptr = &st.row_conf[r * st.r_words];
@@ -450,7 +469,7 @@ void run_cpp_solver(
     }
 
     std::vector<uint64_t> init_cov(st.c_words, 0ULL);
-    std::vector<int> cur_sol(num_cols + num_rows);
+    std::vector<int> cur_sol(st.sol_stride);
     search_cpp(st, 0, init_avail.data(), init_cov.data(), cur_sol.data(), 0, 0.0);
 
     out_stats->solved = (st.sol_count > 0) ? 1 : 0;
@@ -464,10 +483,6 @@ void run_cpp_solver(
 }
 """
 _CPP_SOURCE += r"""
-// =========================================================================
-// 2. NATIVE C++17 SPATIAL WEIGHT GENERATOR (STABLE DENSITY ZONING)
-// =========================================================================
-
 struct BoxRect {
     int r0, c0, h, w;
     int clues;
@@ -585,8 +600,7 @@ void compute_spatial_weights_cpp(int N, const int* grid, std::vector<int>& weigh
     std::stable_sort(rem.begin(), rem.end(), [](const BoxRect& a, const BoxRect& b) { return a.clues > b.clues; });
     for (auto& b : rem) add_box(b.r0, b.c0, b.h, b.w);
 }
-"""
-_CPP_SOURCE += r"""
+
 struct TrailEntry {
     int idx;
     uint64_t old_val;
@@ -606,9 +620,9 @@ struct SudokuCppState {
     std::vector<std::vector<int>> peers;
     std::vector<double> unit_w;
     std::vector<TrailEntry> trail;
-    uint64_t dirty_units[3];
+    uint64_t dirty_units[4] = {0ULL, 0ULL, 0ULL, 0ULL};
     int* out_sols;
-    std::atomic<int>* abort_flag;
+    volatile int* abort_flag;
 
     inline uint64_t next_rand() {
         uint64_t x = rng_state;
@@ -634,7 +648,8 @@ inline void mark_cell_dirty(SudokuCppState& st, int cell_idx) {
     st.dirty_units[u1 >> 6] |= (1ULL << (u1 & 63));
     st.dirty_units[u2 >> 6] |= (1ULL << (u2 & 63));
 }
-
+"""
+_CPP_SOURCE += r"""
 inline void sdk_undo(SudokuCppState& st, size_t saved_len) {
     while (st.trail.size() > saved_len) {
         TrailEntry e = st.trail.back();
@@ -696,7 +711,7 @@ bool sdk_assign(SudokuCppState& st, int i, uint64_t bit) {
 bool sdk_propagate(SudokuCppState& st) {
     bool ch = true;
     while (ch) {
-        if (st.abort_flag->load(std::memory_order_relaxed) || st.hit_restart) return false;
+        if (atomic_load_int(st.abort_flag) || st.hit_restart) return false;
         ch = false;
 
         for (int w = 0; w < 3; ++w) {
@@ -775,7 +790,7 @@ struct SdkCand {
 };
 
 bool sdk_search(SudokuCppState& st) {
-    if (st.abort_flag->load(std::memory_order_relaxed) || st.hit_restart) return false;
+    if (atomic_load_int(st.abort_flag) || st.hit_restart) return false;
     if (!sdk_propagate(st)) return false;
 
     int best_i = -1;
@@ -809,7 +824,7 @@ bool sdk_search(SudokuCppState& st) {
         }
         st.sol_count++;
         if (st.mode == 0 || st.sol_count >= st.max_solutions) {
-            st.abort_flag->store(1, std::memory_order_relaxed);
+            atomic_store_int(st.abort_flag, 1);
             return true;
         }
         return false;
@@ -836,9 +851,9 @@ bool sdk_search(SudokuCppState& st) {
     });
 
     for (int k = 0; k < n_cands; ++k) {
-        if (st.abort_flag->load(std::memory_order_relaxed) || st.hit_restart) return false;
+        if (atomic_load_int(st.abort_flag) || st.hit_restart) return false;
         size_t mark = st.trail.size();
-        st.dirty_units[0] = st.dirty_units[1] = st.dirty_units[2] = 0ULL;
+        st.dirty_units[0] = st.dirty_units[1] = st.dirty_units[2] = st.dirty_units[3] = 0ULL;
         if (sdk_assign(st, best_i, cands[k].bit) && sdk_search(st)) {
             return true;
         }
@@ -851,9 +866,10 @@ _CPP_SOURCE += r"""
 void run_cpp_sudoku(
     int N, const int* raw_grid, const int* spatial_weights_in,
     int mode, int max_solutions, int threshold,
-    std::atomic<int>* abort_flag, SolveStats* out_stats, int* out_sols
+    volatile int* abort_flag, SolveStats* out_stats, int* out_sols
 ) {
-    if (N < 1 || N > 64) {
+    int B = (int)std::round(std::sqrt((double)N));
+    if (N < 1 || N > 64 || B * B != N) {
         out_stats->solved = 0;
         out_stats->solutions_count = 0;
         out_stats->nodes = 0;
@@ -863,7 +879,7 @@ void run_cpp_sudoku(
 
     SudokuCppState st;
     st.N = N;
-    st.B = (int)std::round(std::sqrt((double)N));
+    st.B = B;
     st.SIZE = N * N;
     st.mode = mode;
     st.max_solutions = max_solutions;
@@ -935,10 +951,10 @@ void run_cpp_sudoku(
     int restart_idx = 1;
     long long base_unit = (N == 16 || N == 25) ? 5000LL : ((N >= 64) ? 48000LL : 1000000000LL);
 
-    while (!st.abort_flag->load(std::memory_order_relaxed)) {
+    while (!atomic_load_int(st.abort_flag)) {
         st.board.assign(st.SIZE, st.ALL_MASK);
         st.trail.clear();
-        st.dirty_units[0] = st.dirty_units[1] = st.dirty_units[2] = 0ULL;
+        st.dirty_units[0] = st.dirty_units[1] = st.dirty_units[2] = st.dirty_units[3] = 0ULL;
         for (int u = 0; u < total_units; ++u) st.dirty_units[u >> 6] |= (1ULL << (u & 63));
 
         st.hit_restart = false;
@@ -947,6 +963,10 @@ void run_cpp_sudoku(
         bool valid_init = true;
         for (int i = 0; i < st.SIZE; ++i) {
             int val = raw_grid[i];
+            if (val < 0 || val > N) {
+                valid_init = false;
+                break;
+            }
             if (val != 0) {
                 if (!sdk_assign(st, i, 1ULL << (val - 1))) {
                     valid_init = false;
@@ -976,6 +996,13 @@ void run_cpp_sudoku_batch(
     int N, int num_puzzles, const int* batch_grids, int threshold,
     int num_threads, int* out_solved_count, long long* out_total_nodes, int* out_batch_sols
 ) {
+    int B = (int)std::round(std::sqrt((double)N));
+    if (N < 1 || N > 64 || B * B != N || num_puzzles <= 0) {
+        *out_solved_count = 0;
+        *out_total_nodes = 0;
+        return;
+    }
+
     int SIZE = N * N;
     std::atomic<int> next_idx(0);
     std::atomic<int> total_solved(0);
@@ -989,7 +1016,7 @@ void run_cpp_sudoku_batch(
             while (true) {
                 int idx = next_idx.fetch_add(1);
                 if (idx >= num_puzzles) break;
-                std::atomic<int> local_abort{0};
+                volatile int local_abort = 0;
                 SolveStats stats;
                 int* sol_ptr = out_batch_sols ? (out_batch_sols + idx * SIZE) : nullptr;
                 run_cpp_sudoku(
@@ -1009,6 +1036,7 @@ void run_cpp_sudoku_batch(
 
 }
 """
+
 class _SolveStats(ctypes.Structure):
     _fields_ = [
         ("solved", ctypes.c_int),
@@ -1016,18 +1044,29 @@ class _SolveStats(ctypes.Structure):
         ("nodes", ctypes.c_longlong),
         ("best_cost", ctypes.c_double),
     ]
-
 def _load_cpp_lib():
     tmp_dir = tempfile.gettempdir()
-    cpp_path = os.path.join(tmp_dir, "stephano_conundrum_core_v13_0.cpp")
-    so_path = os.path.join(tmp_dir, "stephano_conundrum_core_v13_0.so")
+    so_path = os.path.join(tmp_dir, "stephano_conundrum_core_v13_1.so")
     if not os.path.exists(so_path):
-        with open(cpp_path, "w") as f:
-            f.write(_CPP_SOURCE)
-        subprocess.run(
-            ["g++", "-O3", "-march=native", "-std=c++17", "-pthread", "-shared", "-fPIC", cpp_path, "-o", so_path],
-            check=True,
-        )
+        unique_id = f"{os.getpid()}_{uuid.uuid4().hex[:8]}"
+        cpp_tmp = os.path.join(tmp_dir, f"stephano_core_{unique_id}.cpp")
+        so_tmp = os.path.join(tmp_dir, f"stephano_core_{unique_id}.so")
+        try:
+            with open(cpp_tmp, "w", encoding="utf-8") as f:
+                f.write(_CPP_SOURCE)
+            subprocess.run(
+                ["g++", "-O3", "-march=native", "-std=c++17", "-pthread", "-shared", "-fPIC", cpp_tmp, "-o", so_tmp],
+                check=True,
+            )
+            os.replace(so_tmp, so_path)
+        finally:
+            for p in (cpp_tmp, so_tmp):
+                if os.path.exists(p):
+                    try:
+                        os.remove(p)
+                    except OSError:
+                        pass
+
     lib = ctypes.CDLL(so_path)
     lib.run_cpp_solver.argtypes = [
         ctypes.c_int, ctypes.c_int,
@@ -1066,17 +1105,22 @@ _CPP_LIB = _load_cpp_lib()
 class BanditLearner:
     """
     Self-Learning AI Layer (UCB1 Multi-Armed Bandit with Persistent JSON Memory).
-    Thread-safe strategy selection and reward tracking per problem fingerprint.
     """
     def __init__(self, memory_file="stephano_brain.json"):
-        self.memory_path = os.path.join(tempfile.gettempdir(), memory_file)
+        data_dir = os.path.join(os.path.expanduser("~"), ".stephano_conundrum")
+        try:
+            os.makedirs(data_dir, exist_ok=True)
+            self.memory_path = os.path.join(data_dir, memory_file)
+        except Exception:
+            self.memory_path = os.path.join(tempfile.gettempdir(), memory_file)
+
         self._lock = threading.Lock()
         self.memory = self._load()
 
     def _load(self):
         if os.path.exists(self.memory_path):
             try:
-                with open(self.memory_path, "r") as f:
+                with open(self.memory_path, "r", encoding="utf-8") as f:
                     return json.load(f)
             except Exception:
                 pass
@@ -1084,8 +1128,8 @@ class BanditLearner:
 
     def _save(self):
         try:
-            tmp_file = self.memory_path + ".tmp"
-            with open(tmp_file, "w") as f:
+            tmp_file = f"{self.memory_path}.{os.getpid()}.tmp"
+            with open(tmp_file, "w", encoding="utf-8") as f:
                 json.dump(self.memory, f, indent=2)
             os.replace(tmp_file, self.memory_path)
         except Exception:
@@ -1120,16 +1164,31 @@ class BanditLearner:
             self.memory[fingerprint][arm]["pulls"] += 1
             self.memory[fingerprint][arm]["reward_sum"] += reward
             self._save()
+
 class StephanoConundrum:
     """
-    StephanoConundrum (v13.0) — Zero-Allocation C++17 Self-Learning Constraint Engine:
-    - Exact Cover (==1) & Set Cover (>=1) Modes with Dynamic Dominance Pruning
-    - Binary Exclusion Symmetry Breaking & Lock-Free Atomic Parallel Portfolio
-    - Native C++17 Stable Spatial Zoning + Luby Xorshift64 Restart Tie-Breaking
+    StephanoConundrum (v13.1) — Hardened Zero-Allocation C++17 Self-Learning Constraint Engine
     """
     def __init__(self, time_limit=15.0, memory_file="stephano_brain.json"):
+        if time_limit <= 0:
+            raise ValueError("time_limit must be greater than 0.")
         self.time_limit = time_limit
         self.brain = BanditLearner(memory_file=memory_file)
+
+    def _validate_sudoku_grid(self, grid):
+        if not isinstance(grid, list) or len(grid) == 0:
+            raise ValueError("Sudoku grid must be a non-empty 2D list.")
+        N = len(grid)
+        B = math.isqrt(N)
+        if N < 1 or N > 64 or B * B != N:
+            raise ValueError(f"Grid size N={N} is invalid. N must be a perfect square between 1 and 64.")
+        for r_idx, row in enumerate(grid):
+            if not isinstance(row, list) or len(row) != N:
+                raise ValueError(f"Row {r_idx} must have length {N}.")
+            for c_idx, val in enumerate(row):
+                if not isinstance(val, int) or isinstance(val, bool) or val < 0 or val > N:
+                    raise ValueError(f"Cell ({r_idx}, {c_idx}) has invalid value {val}. Allowed range: 0..{N}.")
+        return N
 
     def solve(
         self,
@@ -1141,15 +1200,16 @@ class StephanoConundrum:
         cover_type="exact",
     ):
         t0 = time.time()
+        if max_solutions < 1:
+            raise ValueError("max_solutions must be >= 1.")
+
         if (
             num_cols is None
             and isinstance(problem, list)
             and len(problem) > 0
             and isinstance(problem[0], list)
         ):
-            N = len(problem)
-            if N < 1 or N > 64:
-                raise ValueError("Grid size up to 64x64 is supported by the 64-bit C++ core.")
+            N = self._validate_sudoku_grid(problem)
             fp = f"sudoku_{N}x{N}_mode_{mode}"
             arms = ("cpp_spatial_portfolio", "spatial_lcv_th12", "conflict_wdeg_th3")
             chosen_arm = self.brain.select_arm(fp, arms)
@@ -1157,9 +1217,21 @@ class StephanoConundrum:
             self.brain.update(fp, chosen_arm, res["time"], res["solved"])
             res["ai_decision"] = f"Bandit Selected '{chosen_arm}' for [{fp}]"
             return res
-
         if num_cols is not None:
+            if not isinstance(num_cols, int) or num_cols <= 0:
+                raise ValueError("num_cols must be a positive integer.")
+            if not isinstance(problem, list):
+                raise ValueError("problem must be a list of rows.")
+
             num_rows = len(problem)
+            if row_costs is not None and len(row_costs) != num_rows:
+                raise ValueError(f"row_costs length ({len(row_costs)}) must match number of rows ({num_rows}).")
+
+            for r_idx, r in enumerate(problem):
+                for c in r:
+                    if not isinstance(c, int) or c < 0 or c >= num_cols:
+                        raise ValueError(f"Row {r_idx} contains out-of-bounds column index {c} (valid: 0..{num_cols - 1}).")
+
             density = sum(len(r) for r in problem) / max(1, num_cols * num_rows)
             ctype = "set" if cover_type in ("set", "set_cover", ">=") else "exact"
             fp = f"{ctype}_cover_d{int(density*100)}_mode_{mode}"
@@ -1180,9 +1252,11 @@ class StephanoConundrum:
         if num_puzzles == 0:
             return {"solved_count": 0, "total": 0, "time": 0.0, "puzzles_per_sec": 0.0}
 
-        N = len(grids_list[0])
-        if N < 1 or N > 64:
-            raise ValueError("Grid size up to 64x64 is supported by the 64-bit C++ core.")
+        N = self._validate_sudoku_grid(grids_list[0])
+        for idx, g in enumerate(grids_list[1:], start=1):
+            if self._validate_sudoku_grid(g) != N:
+                raise ValueError(f"Puzzle at index {idx} has a different grid size than {N}x{N}.")
+
         SIZE = N * N
         flat_all = [cell for grid in grids_list for row in grid for cell in row]
         c_batch = (ctypes.c_int * len(flat_all))(*flat_all)
@@ -1233,31 +1307,20 @@ class StephanoConundrum:
         rem_time = max(0.05, self.time_limit - (time.time() - t0))
         timer = threading.Timer(rem_time, lambda: setattr(abort_flag, "value", 1))
         timer.daemon = True
-        timer.start()
 
         def worker(th):
             stats = _SolveStats()
             out_sols = (ctypes.c_int * (eff_max * SIZE))()
             _CPP_LIB.run_cpp_sudoku(
-                N,
-                c_grid,
-                None,
-                mode_id,
-                eff_max,
-                th,
-                ctypes.byref(abort_flag),
-                ctypes.byref(stats),
-                out_sols,
+                N, c_grid, None, mode_id, eff_max, th,
+                ctypes.byref(abort_flag), ctypes.byref(stats), out_sols,
             )
             all_grids = []
             if stats.solved:
                 count = min(stats.solutions_count, eff_max)
                 for s in range(count):
                     base = s * SIZE
-                    g = [
-                        [out_sols[base + r * N + c] for c in range(N)]
-                        for r in range(N)
-                    ]
+                    g = [[out_sols[base + r * N + c] for c in range(N)] for r in range(N)]
                     all_grids.append(g)
             return {
                 "solved": bool(stats.solved),
@@ -1266,8 +1329,8 @@ class StephanoConundrum:
                 "solutions_count": stats.solutions_count,
                 "nodes": stats.nodes,
             }
-
         try:
+            timer.start()
             if chosen_arm == "cpp_spatial_portfolio" and mode_id == 0:
                 with ThreadPoolExecutor(max_workers=2) as ex:
                     futs = [ex.submit(worker, 12), ex.submit(worker, 3)]
@@ -1291,24 +1354,20 @@ class StephanoConundrum:
                 return res
         finally:
             timer.cancel()
-    def _run_cpp_engine(
-        self, num_cols, rows_list, mode, cover_type, row_costs, max_solutions, chosen_arm, t0
-    ):
+
+    def _run_cpp_engine(self, num_cols, rows_list, mode, cover_type, row_costs, max_solutions, chosen_arm, t0):
         num_rows = len(rows_list)
         if num_cols <= 0 or num_rows == 0:
             return {
-                "solved": False,
-                "solution": None,
-                "all_solutions": None,
-                "solutions_count": 0,
-                "best_cost": None,
-                "nodes": 0,
-                "time": time.time() - t0,
-                "engine": "C++17 Zero-Alloc Arena (Empty Input Guard)",
+                "solved": False, "solution": None, "all_solutions": None,
+                "solutions_count": 0, "best_cost": None, "nodes": 0,
+                "time": time.time() - t0, "engine": "C++17 Zero-Alloc Arena (Empty Input Guard)",
             }
 
         mode_id = {"first": 0, "all": 1, "optimal": 2}.get(mode, 0)
         cover_mode_id = 1 if cover_type == "set" else 0
+        sol_stride = num_cols + num_rows
+
         flat_list, sizes_list = [], []
         for r in rows_list:
             sizes_list.append(len(r))
@@ -1316,77 +1375,42 @@ class StephanoConundrum:
 
         c_flat = (ctypes.c_int * len(flat_list))(*flat_list)
         c_sizes = (ctypes.c_int * num_rows)(*sizes_list)
-        c_costs = (
-            (ctypes.c_double * num_rows)(*row_costs)
-            if row_costs is not None
-            else None
-        )
+        c_costs = (ctypes.c_double * num_rows)(*row_costs) if row_costs is not None else None
         abort_flag = ctypes.c_int(0)
         shared_best_cost = ctypes.c_double(1e18)
 
         rem_time = max(0.05, self.time_limit - (time.time() - t0))
         timer = threading.Timer(rem_time, lambda: setattr(abort_flag, "value", 1))
         timer.daemon = True
-        timer.start()
 
         def worker(strat_id):
             stats = _SolveStats()
-            best_sol = (ctypes.c_int * (num_cols + num_rows))()
+            best_sol = (ctypes.c_int * sol_stride)()
             best_len = ctypes.c_int(0)
-            all_sols = (
-                (ctypes.c_int * (max_solutions * num_cols))()
-                if mode_id == 1
-                else None
-            )
-            all_lens = (
-                (ctypes.c_int * max_solutions)() if mode_id == 1 else None
-            )
+            all_sols = (ctypes.c_int * (max_solutions * sol_stride))() if mode_id == 1 else None
+            all_lens = (ctypes.c_int * max_solutions)() if mode_id == 1 else None
             _CPP_LIB.run_cpp_solver(
-                num_cols,
-                num_rows,
-                c_flat,
-                c_sizes,
-                c_costs,
-                mode_id,
-                cover_mode_id,
-                strat_id,
-                max_solutions,
-                ctypes.byref(abort_flag),
-                ctypes.byref(shared_best_cost),
-                ctypes.byref(stats),
-                best_sol,
-                ctypes.byref(best_len),
-                all_sols,
-                all_lens,
+                num_cols, num_rows, c_flat, c_sizes, c_costs, mode_id, cover_mode_id,
+                strat_id, max_solutions, ctypes.byref(abort_flag), ctypes.byref(shared_best_cost),
+                ctypes.byref(stats), best_sol, ctypes.byref(best_len), all_sols, all_lens,
             )
             sol_rows = sorted(best_sol[: best_len.value]) if stats.solved else None
             all_list = (
-                [
-                    sorted(
-                        all_sols[
-                            i * num_cols : i * num_cols + all_lens[i]
-                        ]
-                    )
-                    for i in range(min(stats.solutions_count, max_solutions))
-                ]
-                if (mode_id == 1 and stats.solved)
-                else None
+                [sorted(all_sols[i * sol_stride : i * sol_stride + all_lens[i]]) for i in range(min(stats.solutions_count, max_solutions))]
+                if (mode_id == 1 and stats.solved) else None
             )
             return {
-                "solved": bool(stats.solved),
-                "solution": sol_rows,
-                "all_solutions": all_list,
-                "solutions_count": stats.solutions_count,
-                "best_cost": stats.best_cost if stats.solved else None,
+                "solved": bool(stats.solved), "solution": sol_rows, "all_solutions": all_list,
+                "solutions_count": stats.solutions_count, "best_cost": stats.best_cost if stats.solved else None,
                 "nodes": stats.nodes,
             }
 
         try:
+            timer.start()
             if chosen_arm == "cpp_parallel_portfolio" and mode_id in (0, 2):
                 with ThreadPoolExecutor(max_workers=2) as ex:
                     futs = [ex.submit(worker, 0), ex.submit(worker, 1)]
-                    results = []
-                    winner = None
+                    results, winner = [], None
                     for fut in as_completed(futs):
                         r = fut.result()
                         results.append(r)
@@ -1394,7 +1418,6 @@ class StephanoConundrum:
                             abort_flag.value = 1
                             winner = r
                             break
-
                     if mode_id == 2:
                         solved_res = [r for r in results if r["solved"]]
                         if solved_res:
@@ -1404,7 +1427,6 @@ class StephanoConundrum:
                             winner = results[0]
                     elif winner is None:
                         winner = results[0]
-
                     winner["time"] = time.time() - t0
                     winner["engine"] = f"C++17 Zero-Alloc Arena Parallel Portfolio ({cover_type})"
                     return winner
