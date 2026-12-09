@@ -30,6 +30,14 @@ struct SolveStats {
 static inline int popcnt64(uint64_t x) { return __builtin_popcountll(x); }
 static inline int ctz64(uint64_t x) { return __builtin_ctzll(x); }
 
+// تحديث ذري آمن للتكلفة المشتركة بين الخيوط المتوازية (Lock-free Atomic Min)
+static inline void update_atomic_min(std::atomic<double>* target, double val) {
+    double prev = target->load(std::memory_order_relaxed);
+    while (val < prev && !target->compare_exchange_weak(
+        prev, val, std::memory_order_release, std::memory_order_relaxed)) {
+    }
+}
+
 // =========================================================================
 // 1. UNIT-COST INDUSTRIAL OPTIMIZATION & AUTO-SECONDARY EXACT COVER ENGINE
 // =========================================================================
@@ -55,8 +63,8 @@ struct EngineState {
     std::vector<int> best_sol;
     int* all_sols_out;
     int* all_sol_lens;
-    volatile int* abort_flag;
-    double* shared_best_cost;
+    std::atomic<int>* abort_flag;
+    std::atomic<double>* shared_best_cost;
 
     // Pre-allocated Zero-Allocation Depth Arenas
     std::vector<uint64_t> avail_arena;
@@ -97,7 +105,7 @@ bool propagate_ec(EngineState& st, uint64_t* avail, uint64_t* cov, int* cur_sol,
                 if (total_r == 1) {
                     cur_sol[cur_len++] = last_r;
                     cur_cost += st.row_cost[last_r];
-                    if (st.mode == 2 && cur_cost >= *st.shared_best_cost) return false;
+                    if (st.mode == 2 && cur_cost >= st.shared_best_cost->load(std::memory_order_relaxed)) return false;
                     const uint64_t* r_cols_ptr = &st.row_cols[last_r * c_words];
                     const uint64_t* r_conf_ptr = &st.row_conf[last_r * r_words];
                     for (int k = 0; k < c_words; ++k) cov[k] |= r_cols_ptr[k];
@@ -125,8 +133,8 @@ void finalize_solution_rows(EngineState& st, const uint64_t* cov, const int* cur
 }
 
 void search_cpp(EngineState& st, int depth, const uint64_t* avail_in, const uint64_t* cov_in, int* cur_sol, int cur_len, double cur_cost) {
-    if (*st.abort_flag) return;
-    if (st.mode == 2 && cur_cost >= *st.shared_best_cost) return;
+    if (st.abort_flag->load(std::memory_order_relaxed)) return;
+    if (st.mode == 2 && cur_cost >= st.shared_best_cost->load(std::memory_order_relaxed)) return;
 
     int c_words = st.c_words;
     int r_words = st.r_words;
@@ -180,7 +188,7 @@ void search_cpp(EngineState& st, int depth, const uint64_t* avail_in, const uint
         }
     }
 
-    if (st.mode == 2 && !all_cov && (cur_cost + rem_lb) >= (*st.shared_best_cost - 1e-9)) return;
+    if (st.mode == 2 && !all_cov && (cur_cost + rem_lb) >= (st.shared_best_cost->load(std::memory_order_relaxed) - 1e-9)) return;
 
     if (all_cov) {
         st.sol_count++;
@@ -192,15 +200,15 @@ void search_cpp(EngineState& st, int depth, const uint64_t* avail_in, const uint
             std::memcpy(st.best_sol.data(), full_sol.data(), full_len * sizeof(int));
             st.best_sol_len = full_len;
             st.local_best_cost = cur_cost;
-            *st.abort_flag = 1;
+            st.abort_flag->store(1, std::memory_order_relaxed);
         } else if (st.mode == 1) {
             if (st.sol_count <= st.max_solutions && st.all_sols_out) {
                 std::memcpy(st.all_sols_out + (st.sol_count - 1) * st.num_cols, full_sol.data(), full_len * sizeof(int));
                 st.all_sol_lens[st.sol_count - 1] = full_len;
             }
-            if (st.sol_count >= st.max_solutions) *st.abort_flag = 1;
-        } else if (st.mode == 2 && cur_cost < *st.shared_best_cost) {
-            *st.shared_best_cost = cur_cost;
+            if (st.sol_count >= st.max_solutions) st.abort_flag->store(1, std::memory_order_relaxed);
+        } else if (st.mode == 2 && cur_cost < st.shared_best_cost->load(std::memory_order_relaxed)) {
+            update_atomic_min(st.shared_best_cost, cur_cost);
             st.local_best_cost = cur_cost;
             std::memcpy(st.best_sol.data(), full_sol.data(), full_len * sizeof(int));
             st.best_sol_len = full_len;
@@ -239,9 +247,9 @@ void search_cpp(EngineState& st, int depth, const uint64_t* avail_in, const uint
     uint64_t* nxt_cov = &st.cov_arena[(depth + 1) * c_words];
 
     for (int i = 0; i < n_cands; ++i) {
-        if (*st.abort_flag) return;
+        if (st.abort_flag->load(std::memory_order_relaxed)) return;
         int r_idx = cands[i].r_idx;
-        if (st.mode == 2 && (cur_cost + st.row_cost[r_idx]) >= (*st.shared_best_cost - 1e-9)) continue;
+        if (st.mode == 2 && (cur_cost + st.row_cost[r_idx]) >= (st.shared_best_cost->load(std::memory_order_relaxed) - 1e-9)) continue;
         st.nodes++;
         const uint64_t* r_cols_ptr = &st.row_cols[r_idx * c_words];
         const uint64_t* r_conf_ptr = &st.row_conf[r_idx * r_words];
@@ -256,7 +264,7 @@ _CPP_SOURCE += r"""
 void run_cpp_solver(
     int num_cols, int num_rows, const int* flat_rows, const int* row_sizes,
     const double* row_costs, int mode, int strategy, int max_solutions,
-    volatile int* abort_flag, double* shared_best_cost, SolveStats* out_stats,
+    std::atomic<int>* abort_flag, std::atomic<double>* shared_best_cost, SolveStats* out_stats,
     int* out_best_sol, int* out_best_len, int* out_all_sols, int* out_all_lens
 ) {
     EngineState st;
@@ -489,7 +497,7 @@ struct SudokuCppState {
     std::vector<TrailEntry> trail;
     uint64_t dirty_units[3];
     int* out_sols;
-    volatile int* abort_flag;
+    std::atomic<int>* abort_flag;
 
     inline uint64_t next_rand() {
         uint64_t x = rng_state;
@@ -577,7 +585,7 @@ bool sdk_assign(SudokuCppState& st, int i, uint64_t bit) {
 bool sdk_propagate(SudokuCppState& st) {
     bool ch = true;
     while (ch) {
-        if (*st.abort_flag || st.hit_restart) return false;
+        if (st.abort_flag->load(std::memory_order_relaxed) || st.hit_restart) return false;
         ch = false;
 
         for (int w = 0; w < 3; ++w) {
@@ -656,7 +664,7 @@ struct SdkCand {
 };
 
 bool sdk_search(SudokuCppState& st) {
-    if (*st.abort_flag || st.hit_restart) return false;
+    if (st.abort_flag->load(std::memory_order_relaxed) || st.hit_restart) return false;
     if (!sdk_propagate(st)) return false;
 
     int best_i = -1;
@@ -690,7 +698,7 @@ bool sdk_search(SudokuCppState& st) {
         }
         st.sol_count++;
         if (st.mode == 0 || st.sol_count >= st.max_solutions) {
-            *st.abort_flag = 1;
+            st.abort_flag->store(1, std::memory_order_relaxed);
             return true;
         }
         return false;
@@ -717,7 +725,7 @@ bool sdk_search(SudokuCppState& st) {
     });
 
     for (int k = 0; k < n_cands; ++k) {
-        if (*st.abort_flag || st.hit_restart) return false;
+        if (st.abort_flag->load(std::memory_order_relaxed) || st.hit_restart) return false;
         size_t mark = st.trail.size();
         st.dirty_units[0] = st.dirty_units[1] = st.dirty_units[2] = 0ULL;
         if (sdk_assign(st, best_i, cands[k].bit) && sdk_search(st)) {
@@ -725,6 +733,7 @@ bool sdk_search(SudokuCppState& st) {
         }
         sdk_undo(st, mark);
     }
+
     return false;
 }
 """
@@ -732,8 +741,16 @@ _CPP_SOURCE += r"""
 void run_cpp_sudoku(
     int N, const int* raw_grid, const int* spatial_weights_in,
     int mode, int max_solutions, int threshold,
-    volatile int* abort_flag, SolveStats* out_stats, int* out_sols
+    std::atomic<int>* abort_flag, SolveStats* out_stats, int* out_sols
 ) {
+    if (N < 1 || N > 64) {
+        out_stats->solved = 0;
+        out_stats->solutions_count = 0;
+        out_stats->nodes = 0;
+        out_stats->best_cost = 0.0;
+        return;
+    }
+
     SudokuCppState st;
     st.N = N;
     st.B = (int)std::round(std::sqrt((double)N));
@@ -808,7 +825,7 @@ void run_cpp_sudoku(
     int restart_idx = 1;
     long long base_unit = (N == 16 || N == 25) ? 5000LL : ((N >= 64) ? 48000LL : 1000000000LL);
 
-    while (!(*st.abort_flag)) {
+    while (!st.abort_flag->load(std::memory_order_relaxed)) {
         st.board.assign(st.SIZE, st.ALL_MASK);
         st.trail.clear();
         st.dirty_units[0] = st.dirty_units[1] = st.dirty_units[2] = 0ULL;
@@ -862,7 +879,7 @@ void run_cpp_sudoku_batch(
             while (true) {
                 int idx = next_idx.fetch_add(1);
                 if (idx >= num_puzzles) break;
-                volatile int local_abort = 0;
+                std::atomic<int> local_abort{0};
                 SolveStats stats;
                 int* sol_ptr = out_batch_sols ? (out_batch_sols + idx * SIZE) : nullptr;
                 run_cpp_sudoku(
@@ -892,14 +909,15 @@ class _SolveStats(ctypes.Structure):
 
 def _load_cpp_lib():
     tmp_dir = tempfile.gettempdir()
-    cpp_path = os.path.join(tmp_dir, "stephano_conundrum_core_v12_0.cpp")
-    so_path = os.path.join(tmp_dir, "stephano_conundrum_core_v12_0.so")
-    with open(cpp_path, "w") as f:
-        f.write(_CPP_SOURCE)
-    subprocess.run(
-        ["g++", "-O3", "-march=native", "-std=c++17", "-pthread", "-shared", "-fPIC", cpp_path, "-o", so_path],
-        check=True,
-    )
+    cpp_path = os.path.join(tmp_dir, "stephano_conundrum_core_v12_1.cpp")
+    so_path = os.path.join(tmp_dir, "stephano_conundrum_core_v12_1.so")
+    if not os.path.exists(so_path):
+        with open(cpp_path, "w") as f:
+            f.write(_CPP_SOURCE)
+        subprocess.run(
+            ["g++", "-O3", "-march=native", "-std=c++17", "-pthread", "-shared", "-fPIC", cpp_path, "-o", so_path],
+            check=True,
+        )
     lib = ctypes.CDLL(so_path)
     lib.run_cpp_solver.argtypes = [
         ctypes.c_int, ctypes.c_int,
@@ -935,7 +953,6 @@ def _load_cpp_lib():
 
 _CPP_LIB = _load_cpp_lib()
 
-
 class BanditLearner:
     """
     Self-Learning AI Layer (UCB1 Multi-Armed Bandit with Persistent JSON Memory).
@@ -957,8 +974,10 @@ class BanditLearner:
 
     def _save(self):
         try:
-            with open(self.memory_path, "w") as f:
+            tmp_file = self.memory_path + ".tmp"
+            with open(tmp_file, "w") as f:
                 json.dump(self.memory, f, indent=2)
+            os.replace(tmp_file, self.memory_path)
         except Exception:
             pass
 
@@ -993,8 +1012,8 @@ class BanditLearner:
             self._save()
 class StephanoConundrum:
     """
-    StephanoConundrum (v12.0) — Zero-Allocation C++17 Self-Learning Constraint Engine:
-    - Cost-per-Task Branching & Dynamic Lookahead Lower Bound Pruning
+    StephanoConundrum (v12.1) — Zero-Allocation C++17 Self-Learning Constraint Engine:
+    - Lock-free Atomic Parallel Portfolio & Dynamic Lookahead Lower Bound Pruning
     - Autonomous Secondary Column Discovery in C++17
     - Native C++17 Stable Spatial Zoning + Luby Xorshift64 Restart Tie-Breaking
     """
@@ -1018,7 +1037,7 @@ class StephanoConundrum:
             and isinstance(problem[0], list)
         ):
             N = len(problem)
-            if N > 64:
+            if N < 1 or N > 64:
                 raise ValueError("Grid size up to 64x64 is supported by the 64-bit C++ core.")
             fp = f"sudoku_{N}x{N}_mode_{mode}"
             arms = ("cpp_spatial_portfolio", "spatial_lcv_th12", "conflict_wdeg_th3")
@@ -1050,6 +1069,8 @@ class StephanoConundrum:
             return {"solved_count": 0, "total": 0, "time": 0.0, "puzzles_per_sec": 0.0}
 
         N = len(grids_list[0])
+        if N < 1 or N > 64:
+            raise ValueError("Grid size up to 64x64 is supported by the 64-bit C++ core.")
         SIZE = N * N
         flat_all = [cell for grid in grids_list for row in grid for cell in row]
         c_batch = (ctypes.c_int * len(flat_all))(*flat_all)
@@ -1162,6 +1183,18 @@ class StephanoConundrum:
         self, num_cols, rows_list, mode, row_costs, max_solutions, chosen_arm, t0
     ):
         num_rows = len(rows_list)
+        if num_cols <= 0 or num_rows == 0:
+            return {
+                "solved": False,
+                "solution": None,
+                "all_solutions": None,
+                "solutions_count": 0,
+                "best_cost": None,
+                "nodes": 0,
+                "time": time.time() - t0,
+                "engine": "C++17 Zero-Alloc Arena (Empty Input Guard)",
+            }
+
         mode_id = {"first": 0, "all": 1, "optimal": 2}.get(mode, 0)
         flat_list, sizes_list = [], []
         for r in rows_list:
@@ -1269,4 +1302,3 @@ class StephanoConundrum:
                 return res
         finally:
             timer.cancel()
-
