@@ -416,10 +416,8 @@ void run_cpp_solver(
     int* out_best_sol, int* out_best_len, int* out_all_sols, int* out_all_lens
 ) {
     if (num_cols <= 0 || num_rows <= 0) {
-        out_stats->solved = 0;
-        out_stats->solutions_count = 0;
-        out_stats->nodes = 0;
-        out_stats->best_cost = -1.0;
+        out_stats->solved = 0; out_stats->solutions_count = 0;
+        out_stats->nodes = 0; out_stats->best_cost = -1.0;
         *out_best_len = 0;
         return;
     }
@@ -443,11 +441,9 @@ void run_cpp_solver(
     st.row_cols.assign(num_rows * st.c_words, 0ULL);
     st.col_rows.assign(num_cols * st.r_words, 0ULL);
     st.row_conf.assign(num_rows * st.r_words, 0ULL);
-    st.row_cost.resize(num_rows);
-    st.row_unit_cost.resize(num_rows);
-    st.row_static_w.assign(num_rows, 0);
-    st.col_w.assign(num_cols, 1.0); st.best_sol.resize(st.sol_stride);
-    st.col_min_cost.assign(num_cols, 1e18);
+    st.row_cost.resize(num_rows); st.row_unit_cost.resize(num_rows);
+    st.row_static_w.assign(num_rows, 0); st.col_w.assign(num_cols, 1.0);
+    st.best_sol.resize(st.sol_stride); st.col_min_cost.assign(num_cols, 1e18);
 
     int max_depth = num_cols + num_rows + 12;
     st.avail_arena.resize((size_t)max_depth * st.r_words, 0ULL);
@@ -542,13 +538,11 @@ _CPP_SOURCE += r"""
     }
 }
 
-struct BoxRect {
-    int r0, c0, h, w;
-    int clues;
-};
+struct BoxRect { int r0, c0, h, w, clues; };
 
 void compute_spatial_weights_cpp(int N, const int* grid, std::vector<int>& weights) {
     int B = (int)std::round(std::sqrt((double)N));
+    if (N < 1 || N > 64 || B * B != N) return;
     int half = N / 2;
     int b_half = std::max(1, B / 2);
     weights.assign(N * N, 0);
@@ -556,33 +550,23 @@ void compute_spatial_weights_cpp(int N, const int* grid, std::vector<int>& weigh
 
     auto count_clues = [&](int r0, int c0, int h, int w) -> int {
         int cnt = 0;
-        int r_end = std::min(r0 + h, N);
-        int c_end = std::min(c0 + w, N);
-        for (int r = r0; r < r_end; ++r) {
-            for (int c = c0; c < c_end; ++c) {
+        int r_end = std::min(r0 + h, N), c_end = std::min(c0 + w, N);
+        for (int r = r0; r < r_end; ++r)
+            for (int c = c0; c < c_end; ++c)
                 if (grid[r * N + c] != 0) cnt++;
-            }
-        }
         return cnt;
     };
 
     auto add_box = [&](int r0, int c0, int h, int w) {
-        int r_end = std::min(r0 + h, N);
-        int c_end = std::min(c0 + w, N);
-        for (int r = r0; r < r_end; ++r) {
+        int r_end = std::min(r0 + h, N), c_end = std::min(c0 + w, N);
+        for (int r = r0; r < r_end; ++r)
             for (int c = c0; c < c_end; ++c) {
                 int idx = r * N + c;
-                if (weights[idx] == 0) {
-                    weights[idx] = ++rank;
-                }
+                if (weights[idx] == 0) weights[idx] = ++rank;
             }
-        }
     };
 
-    int p_size = b_half;
-    int b_size = std::max(1, B - 1);
-    int e_off = half - b_half / 2;
-
+    int p_size = b_half, b_size = std::max(1, B - 1), e_off = half - b_half / 2;
     std::vector<BoxRect> purple = {{half - p_size / 2, half - p_size / 2, p_size, p_size, 0}};
     std::vector<BoxRect> blue = {
         {std::max(0, half - b_size + 1), half - 1, b_size, b_size, 0},
@@ -590,36 +574,15 @@ void compute_spatial_weights_cpp(int N, const int* grid, std::vector<int>& weigh
         {half - 1, std::max(0, half - b_size + 1), b_size, b_size, 0},
         {half - 1, half - 1, b_size, b_size, 0}
     };
-    std::vector<BoxRect> red = {
-        {0, N - b_half, b_half, b_half, 0},
-        {0, 0, b_half, b_half, 0},
-        {N - b_half, 0, b_half, b_half, 0},
-        {N - b_half, N - b_half, b_half, b_half, 0}
-    };
-    std::vector<BoxRect> cyan = {
-        {0, N - B, B, B, 0},
-        {0, 0, B, B, 0},
-        {N - B, 0, B, B, 0},
-        {N - B, N - B, B, B, 0}
-    };
-    std::vector<BoxRect> yellow = {
-        {e_off, N - b_half, b_half, b_half, 0},
-        {0, e_off, b_half, b_half, 0},
-        {e_off, 0, b_half, b_half, 0},
-        {N - b_half, e_off, b_half, b_half, 0}
-    };
-    std::vector<BoxRect> brown = {
-        {e_off, N - B, b_half, b_half, 0},
-        {b_half, e_off, b_half, b_half, 0},
-        {e_off, b_half, b_half, b_half, 0},
-        {N - B, e_off, b_half, b_half, 0}
-    };
+    std::vector<BoxRect> red = {{0, N - b_half, b_half, b_half, 0}, {0, 0, b_half, b_half, 0}, {N - b_half, 0, b_half, b_half, 0}, {N - b_half, N - b_half, b_half, b_half, 0}};
+    std::vector<BoxRect> cyan = {{0, N - B, B, B, 0}, {0, 0, B, B, 0}, {N - B, 0, B, B, 0}, {N - B, N - B, B, B, 0}};
+    std::vector<BoxRect> yellow = {{e_off, N - b_half, b_half, b_half, 0}, {0, e_off, b_half, b_half, 0}, {e_off, 0, b_half, b_half, 0}, {N - b_half, e_off, b_half, b_half, 0}};
+    std::vector<BoxRect> brown = {{e_off, N - B, b_half, b_half, 0}, {b_half, e_off, b_half, b_half, 0}, {e_off, b_half, b_half, b_half, 0}, {N - B, e_off, b_half, b_half, 0}};
 
     auto sort_boxes = [&](std::vector<BoxRect>& list) {
         for (auto& b : list) b.clues = count_clues(b.r0, b.c0, b.h, b.w);
         std::stable_sort(list.begin(), list.end(), [](const BoxRect& a, const BoxRect& b) { return a.clues > b.clues; });
     };
-
     sort_boxes(blue); sort_boxes(red); sort_boxes(cyan); sort_boxes(yellow); sort_boxes(brown);
 
     int c_r0 = std::max(0, half - (B + b_half) / 2);
@@ -634,24 +597,15 @@ void compute_spatial_weights_cpp(int N, const int* grid, std::vector<int>& weigh
     std::stable_sort(zones, zones + 3, [](const Zone& a, const Zone& b) { return a.density > b.density; });
 
     for (int z = 0; z < 3; ++z) {
-        if (zones[z].id == 0) {
-            for (auto& b : blue) add_box(b.r0, b.c0, b.h, b.w);
-            for (auto& b : purple) add_box(b.r0, b.c0, b.h, b.w);
-        } else if (zones[z].id == 1) {
-            for (auto& b : red) add_box(b.r0, b.c0, b.h, b.w);
-            for (auto& b : cyan) add_box(b.r0, b.c0, b.h, b.w);
-        } else {
-            for (auto& b : yellow) add_box(b.r0, b.c0, b.h, b.w);
-            for (auto& b : brown) add_box(b.r0, b.c0, b.h, b.w);
-        }
+        if (zones[z].id == 0) { for (auto& b : blue) add_box(b.r0, b.c0, b.h, b.w); for (auto& b : purple) add_box(b.r0, b.c0, b.h, b.w); }
+        else if (zones[z].id == 1) { for (auto& b : red) add_box(b.r0, b.c0, b.h, b.w); for (auto& b : cyan) add_box(b.r0, b.c0, b.h, b.w); }
+        else { for (auto& b : yellow) add_box(b.r0, b.c0, b.h, b.w); for (auto& b : brown) add_box(b.r0, b.c0, b.h, b.w); }
     }
 
     std::vector<BoxRect> rem;
-    for (int r = 0; r < N; r += b_half) {
-        for (int c = 0; c < N; c += b_half) {
+    for (int r = 0; r < N; r += b_half)
+        for (int c = 0; c < N; c += b_half)
             rem.push_back({r, c, b_half, b_half, count_clues(r, c, b_half, b_half)});
-        }
-    }
     std::stable_sort(rem.begin(), rem.end(), [](const BoxRect& a, const BoxRect& b) { return a.clues > b.clues; });
     for (auto& b : rem) add_box(b.r0, b.c0, b.h, b.w);
 }
@@ -939,7 +893,7 @@ void sdk_search_iterative(SudokuCppState& st) {
             if (atomic_load_int(st.abort_flag) || st.hit_restart) return;
             uint64_t bit = fr.cands[fr.cand_idx++].bit;
             fr.trail_mark = st.trail.size();
-            st.dirty_units[0] = st.dirty_units[1] = st.dirty_units[2] = st.dirty_units[3] = 0ULL;
+            std::memset(st.dirty_units, 0, sizeof(st.dirty_units));
 
             if (sdk_assign(st, fr.best_i, bit)) {
                 stack[sp + 1].expanded = false;
@@ -989,20 +943,16 @@ void run_cpp_sudoku(
     st.cell_u0.resize(st.SIZE); st.cell_u1.resize(st.SIZE); st.cell_u2.resize(st.SIZE);
     st.peers.resize(st.SIZE);
 
-    for (int r = 0; r < N; ++r) {
+    for (int r = 0; r < N; ++r)
         for (int c = 0; c < N; ++c) st.units[r].push_back(r * N + c);
-    }
-    for (int c = 0; c < N; ++c) {
+    for (int c = 0; c < N; ++c)
         for (int r = 0; r < N; ++r) st.units[N + c].push_back(r * N + c);
-    }
     for (int br = 0; br < st.B; ++br) {
         for (int bc = 0; bc < st.B; ++bc) {
             int u_idx = 2 * N + br * st.B + bc;
-            for (int dr = 0; dr < st.B; ++dr) {
-                for (int dc = 0; dc < st.B; ++dc) {
+            for (int dr = 0; dr < st.B; ++dr)
+                for (int dc = 0; dc < st.B; ++dc)
                     st.units[u_idx].push_back((br * st.B + dr) * N + (bc * st.B + dc));
-                }
-            }
         }
     }
 
@@ -1033,7 +983,7 @@ void run_cpp_sudoku(
     while (!atomic_load_int(st.abort_flag)) {
         st.board.assign(st.SIZE, st.ALL_MASK);
         st.trail.clear();
-        st.dirty_units[0] = st.dirty_units[1] = st.dirty_units[2] = st.dirty_units[3] = 0ULL;
+        std::memset(st.dirty_units, 0, sizeof(st.dirty_units));
         for (int u = 0; u < total_units; ++u) st.dirty_units[u >> 6] |= (1ULL << (u & 63));
 
         st.hit_restart = false;
@@ -1089,27 +1039,12 @@ void run_cpp_sudoku_batch(
                 if (idx >= num_puzzles) break;
 
                 volatile int local_abort = 0;
-                std::atomic<bool> task_done(false);
-
-                std::thread watchdog([&]() {
-                    while (!task_done.load(std::memory_order_acquire)) {
-                        if (atomic_load_int(global_abort_flag)) {
-                            atomic_store_int(&local_abort, 1);
-                            break;
-                        }
-                        std::this_thread::sleep_for(std::chrono::milliseconds(5));
-                    }
-                });
-
                 SolveStats stats;
                 int* sol_ptr = out_batch_sols ? (out_batch_sols + idx * SIZE) : nullptr;
                 run_cpp_sudoku(
                     N, batch_grids + idx * SIZE, nullptr,
                     0, 1, threshold, &local_abort, &stats, sol_ptr
                 );
-
-                task_done.store(true, std::memory_order_release);
-                watchdog.join();
 
                 if (stats.solved) total_solved.fetch_add(1);
                 total_nodes.fetch_add(stats.nodes);
@@ -1136,6 +1071,32 @@ def _get_storage_dir():
     except Exception:
         return tempfile.gettempdir()
 
+class _FileLock:
+    """Cross-Platform OS-level file lock to prevent multi-process JSON & DLL corruption."""
+    def __init__(self, lock_path):
+        self.lock_path = lock_path
+        self.fp = None
+
+    def __enter__(self):
+        self.fp = open(self.lock_path, "w")
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(self.fp.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(self.fp.fileno(), fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        if self.fp:
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(self.fp.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(self.fp.fileno(), fcntl.LOCK_UN)
+            self.fp.close()
+
 class _SolveStats(ctypes.Structure):
     _fields_ = [
         ("solved", ctypes.c_int),
@@ -1160,7 +1121,9 @@ def _compile_and_load(lib_path):
     try:
         with open(cpp_tmp, "w", encoding="utf-8") as f:
             f.write(_CPP_SOURCE)
-        cmd = ["g++", "-O3", "-march=native", "-std=c++17", "-pthread", "-shared"]
+        cmd = ["g++", "-O3", "-std=c++17", "-pthread", "-shared"]
+        if os.environ.get("STEPHANO_PORTABLE_BUILD") != "1":
+            cmd.append("-march=native")
         if os.name != "nt":
             cmd.append("-fPIC")
         cmd.extend([cpp_tmp, "-o", lib_tmp])
@@ -1179,28 +1142,30 @@ def _load_cpp_lib():
     storage_dir = _get_storage_dir()
     ext = ".dll" if os.name == "nt" else ".so"
     src_hash = hashlib.sha256(_CPP_SOURCE.encode("utf-8")).hexdigest()[:16]
-    lib_path = os.path.join(storage_dir, f"stephano_core_v13_2_{src_hash}{ext}")
+    lib_path = os.path.join(storage_dir, f"stephano_core_v13_3_{src_hash}{ext}")
+    compile_lock = lib_path + ".compile.lock"
 
-    lib = None
-    if os.path.exists(lib_path):
-        try:
-            lib = ctypes.CDLL(lib_path)
-        except OSError:
+    with _FileLock(compile_lock):
+        lib = None
+        if os.path.exists(lib_path):
             try:
-                os.remove(lib_path)
+                lib = ctypes.CDLL(lib_path)
             except OSError:
-                pass
-            lib = None
+                try:
+                    os.remove(lib_path)
+                except OSError:
+                    pass
+                lib = None
 
-    if lib is None:
-        lib = _compile_and_load(lib_path)
+        if lib is None:
+            lib = _compile_and_load(lib_path)
 
-    for old_bin in glob.glob(os.path.join(storage_dir, f"stephano_core_v13_*{ext}")):
-        if old_bin != lib_path:
-            try:
-                os.remove(old_bin)
-            except OSError:
-                pass
+        for old_bin in glob.glob(os.path.join(storage_dir, f"stephano_core_v13_*{ext}")):
+            if old_bin != lib_path:
+                try:
+                    os.remove(old_bin)
+                except OSError:
+                    pass
 
     lib.trigger_abort.argtypes = [ctypes.POINTER(ctypes.c_int)]
     lib.run_cpp_solver.argtypes = [
@@ -1213,56 +1178,18 @@ def _load_cpp_lib():
         ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
     ]
     lib.run_cpp_sudoku.argtypes = [
-        ctypes.c_int,
-        ctypes.POINTER(ctypes.c_int),
-        ctypes.POINTER(ctypes.c_int),
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.POINTER(ctypes.c_int),
-        ctypes.POINTER(_SolveStats),
-        ctypes.POINTER(ctypes.c_int),
+        ctypes.c_int, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
+        ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ctypes.POINTER(ctypes.c_int), ctypes.POINTER(_SolveStats), ctypes.POINTER(ctypes.c_int),
     ]
     lib.run_cpp_sudoku_batch.argtypes = [
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.POINTER(ctypes.c_int),
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.POINTER(ctypes.c_int),
-        ctypes.POINTER(ctypes.c_int),
-        ctypes.POINTER(ctypes.c_longlong),
-        ctypes.POINTER(ctypes.c_int),
+        ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_int),
+        ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_int),
+        ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_longlong), ctypes.POINTER(ctypes.c_int),
     ]
     return lib
 
 _CPP_LIB = _load_cpp_lib()
-
-class _FileLock:
-    """Cross-Platform OS-level file lock to prevent multi-process JSON corruption."""
-    def __init__(self, lock_path):
-        self.lock_path = lock_path
-        self.fp = None
-
-    def __enter__(self):
-        self.fp = open(self.lock_path, "w")
-        if os.name == "nt":
-            import msvcrt
-            msvcrt.locking(self.fp.fileno(), msvcrt.LK_LOCK, 1)
-        else:
-            import fcntl
-            fcntl.flock(self.fp.fileno(), fcntl.LOCK_EX)
-        return self
-
-    def __exit__(self, exc_type, exc_val, exc_tb):
-        if self.fp:
-            if os.name == "nt":
-                import msvcrt
-                msvcrt.locking(self.fp.fileno(), msvcrt.LK_UNLCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(self.fp.fileno(), fcntl.LOCK_UN)
-            self.fp.close()
 class BanditLearner:
     """
     Self-Learning AI Layer (Discounted UCB1 Multi-Armed Bandit with Process-Safe Persistent Memory).
@@ -1336,7 +1263,7 @@ class BanditLearner:
 
 class StephanoConundrum:
     """
-    StephanoConundrum (v13.2) — Cloud-Hardened Zero-Recursion C++17 Constraint Engine
+    StephanoConundrum (v13.3) — Cloud-Hardened Zero-Recursion C++17 Constraint Engine
     """
     MAX_ARENA_CANDIDATES = 50_000_000
 
@@ -1385,12 +1312,13 @@ class StephanoConundrum:
             arms = ("cpp_spatial_portfolio", "spatial_lcv_th12", "conflict_wdeg_th3")
             chosen_arm = self.brain.select_arm(fp, arms)
             res = self._solve_sudoku_cpp(problem, mode, max_solutions, chosen_arm, t0)
-            self.brain.update(fp, chosen_arm, res["time"], res["solved"])
-            res["ai_decision"] = f"Bandit Selected '{chosen_arm}' for [{fp}]"
+            actual_arm = res.pop("winner_arm", chosen_arm)
+            self.brain.update(fp, actual_arm, res["time"], res["solved"])
+            res["ai_decision"] = f"Bandit Selected '{chosen_arm}' (Winner: '{actual_arm}') for [{fp}]"
             return res
 
         if num_cols is not None:
-            if not isinstance(num_cols, int) or num_cols <= 0:
+            if not isinstance(num_cols, int) or isinstance(num_cols, bool) or num_cols <= 0:
                 raise ValueError("num_cols must be a positive integer.")
             if not isinstance(problem, (list, tuple)):
                 raise ValueError("problem must be a sequence of rows.")
@@ -1406,21 +1334,29 @@ class StephanoConundrum:
             if row_costs is not None and len(row_costs) != num_rows:
                 raise ValueError(f"row_costs length ({len(row_costs)}) must match number of rows ({num_rows}).")
 
+            cleaned_problem = []
             for r_idx, r in enumerate(problem):
+                seen = set()
+                clean_r = []
                 for c in r:
-                    if not isinstance(c, int) or c < 0 or c >= num_cols:
+                    if not isinstance(c, int) or isinstance(c, bool) or c < 0 or c >= num_cols:
                         raise ValueError(f"Row {r_idx} contains out-of-bounds column index {c} (valid: 0..{num_cols - 1}).")
+                    if c not in seen:
+                        seen.add(c)
+                        clean_r.append(c)
+                cleaned_problem.append(clean_r)
 
-            density = sum(len(r) for r in problem) / max(1, num_cols * num_rows)
+            density = sum(len(r) for r in cleaned_problem) / max(1, num_cols * num_rows)
             ctype = "set" if cover_type in ("set", "set_cover", ">=") else "exact"
             fp = f"{ctype}_cover_d{int(density*100)}_mode_{mode}"
             arms = ("cpp_parallel_portfolio", "cpp_lcv_only", "cpp_fail_first_only")
             chosen_arm = self.brain.select_arm(fp, arms)
             res = self._run_cpp_engine(
-                num_cols, problem, mode, ctype, row_costs, max_solutions, chosen_arm, t0
+                num_cols, cleaned_problem, mode, ctype, row_costs, max_solutions, chosen_arm, t0
             )
-            self.brain.update(fp, chosen_arm, res["time"], res["solved"])
-            res["ai_decision"] = f"Bandit Selected '{chosen_arm}' for [{fp}]"
+            actual_arm = res.pop("winner_arm", chosen_arm)
+            self.brain.update(fp, actual_arm, res["time"], res["solved"])
+            res["ai_decision"] = f"Bandit Selected '{chosen_arm}' (Winner: '{actual_arm}') for [{fp}]"
             return res
 
         raise ValueError("Invalid problem format.")
@@ -1519,6 +1455,7 @@ class StephanoConundrum:
                 "all_solutions": all_grids if mode_id == 1 else None,
                 "solutions_count": stats.solutions_count,
                 "nodes": stats.nodes,
+                "winner_arm": "spatial_lcv_th12" if th == 12 else "conflict_wdeg_th3",
             }
 
         try:
@@ -1535,6 +1472,7 @@ class StephanoConundrum:
                             break
                     if winner is None:
                         winner = futs[0].result()
+                        winner["winner_arm"] = chosen_arm
                     winner["time"] = time.time() - t0
                     winner["engine"] = f"C++17 Iterative Spatial Portfolio ({N}x{N})"
                     return winner
@@ -1554,6 +1492,7 @@ class StephanoConundrum:
                 "solved": False, "solution": None, "all_solutions": None,
                 "solutions_count": 0, "best_cost": None, "nodes": 0,
                 "time": time.time() - t0, "engine": "C++17 Zero-Alloc Iterative Arena (Empty Input Guard)",
+                "winner_arm": chosen_arm,
             }
 
         mode_id = {"first": 0, "all": 1, "optimal": 2}.get(mode, 0)
@@ -1596,6 +1535,7 @@ class StephanoConundrum:
                 "solved": bool(stats.solved), "solution": sol_rows, "all_solutions": all_list,
                 "solutions_count": stats.solutions_count, "best_cost": stats.best_cost if stats.solved else None,
                 "nodes": stats.nodes,
+                "winner_arm": "cpp_fail_first_only" if strat_id == 1 else "cpp_lcv_only",
             }
 
         try:
@@ -1618,8 +1558,10 @@ class StephanoConundrum:
                             winner["nodes"] = sum(r["nodes"] for r in results)
                         else:
                             winner = results[0]
+                            winner["winner_arm"] = chosen_arm
                     elif winner is None:
                         winner = results[0]
+                        winner["winner_arm"] = chosen_arm
                     winner["time"] = time.time() - t0
                     winner["engine"] = f"C++17 Iterative Arena Parallel Portfolio ({cover_type})"
                     return winner
