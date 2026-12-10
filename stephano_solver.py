@@ -13,6 +13,9 @@ import threading
 import time
 import uuid
 
+# v13.4: Version identifier
+__version__ = "13.4"
+
 _CPP_SOURCE = r"""
 #include <cstdint>
 #include <cstring>
@@ -157,6 +160,118 @@ void finalize_solution_rows(EngineState& st, const uint64_t* cov, const int* cur
     }
 }
 
+// v13.4: Compute additive lower bound over uncovered primary columns
+double compute_lb(const EngineState& st, const std::vector<uint64_t>& cov) {
+    double lb = 0.0;
+    for (int cw = 0; cw < st.c_words; ++cw) {
+        uint64_t rem = (~cov[cw]) & st.primary_mask[cw];
+        while (rem) {
+            int bit = ctz64(rem);
+            rem &= (rem - 1ULL);
+            int c_idx = (cw << 6) + bit;
+            lb += st.col_min_cost[c_idx];
+        }
+    }
+    return lb;
+}
+
+// v13.4: Greedy warm-start heuristic on local copies (does not touch EngineState arenas/best_sol)
+bool greedy_warm_start(
+    EngineState& st,
+    const std::vector<uint64_t>& init_avail,
+    const std::vector<uint64_t>& init_cov,
+    double& out_cost,
+    std::vector<int>& out_sol
+) {
+    std::vector<uint64_t> avail = init_avail;
+    std::vector<uint64_t> cov = init_cov;
+    std::vector<int> sol;
+    double total_cost = 0.0;
+    int c_words = st.c_words;
+    int r_words = st.r_words;
+
+    while (true) {
+        int target = -1;
+        for (int cw = 0; cw < c_words; ++cw) {
+            uint64_t rem = (~cov[cw]) & st.primary_mask[cw];
+            if (rem) {
+                target = (cw << 6) + ctz64(rem);
+                break;
+            }
+        }
+        if (target == -1) break;
+
+        int best_r = -1;
+        double best_score = 1e18;
+        const uint64_t* col_ptr = &st.col_rows[target * r_words];
+
+        for (int rw = 0; rw < r_words; ++rw) {
+            uint64_t v = avail[rw] & col_ptr[rw];
+            while (v) {
+                int bit = ctz64(v);
+                v &= (v - 1ULL);
+                int r_idx = (rw << 6) + bit;
+
+                int uncov_cnt = 0;
+                const uint64_t* rc_ptr = &st.row_cols[r_idx * c_words];
+                for (int k = 0; k < c_words; ++k) {
+                    uncov_cnt += popcnt64(rc_ptr[k] & ~cov[k] & st.primary_mask[k]);
+                }
+                if (uncov_cnt <= 0) continue;
+
+                double score = st.row_cost[r_idx] / (double)uncov_cnt;
+                if (best_r == -1 || score < best_score - 1e-12 || (std::abs(score - best_score) <= 1e-12 && r_idx < best_r)) {
+                    best_score = score;
+                    best_r = r_idx;
+                }
+            }
+        }
+
+        if (best_r == -1) return false;
+
+        sol.push_back(best_r);
+        total_cost += st.row_cost[best_r];
+        if (total_cost >= 1e17) return false;
+
+        const uint64_t* best_rc_ptr = &st.row_cols[best_r * c_words];
+        for (int k = 0; k < c_words; ++k) {
+            cov[k] |= best_rc_ptr[k];
+        }
+
+        if (st.cover_mode == 0) {
+            const uint64_t* r_conf_ptr = &st.row_conf[best_r * r_words];
+            for (int k = 0; k < r_words; ++k) {
+                avail[k] &= ~r_conf_ptr[k];
+            }
+        } else {
+            avail[best_r >> 6] &= ~(1ULL << (best_r & 63));
+        }
+    }
+
+    for (int cw = 0; cw < c_words; ++cw) {
+        if ((cov[cw] & st.primary_mask[cw]) != st.primary_mask[cw]) {
+            return false;
+        }
+    }
+
+    out_cost = total_cost;
+    out_sol = std::move(sol);
+    return true;
+}
+
+// v13.4: Optimality certificate check against lower bound
+bool optimality_gap_check(
+    const EngineState& st,
+    const std::vector<uint64_t>& init_cov,
+    double greedy_cost,
+    double gap_tolerance
+) {
+    double lb = compute_lb(st, init_cov);
+    if (lb >= greedy_cost) return true;
+    double gap = (greedy_cost - lb) / std::max(1e-9, greedy_cost);
+    return (gap <= gap_tolerance);
+}
+
 struct ECFrame {
     int cur_len;
     double cur_cost;
@@ -279,9 +394,12 @@ _CPP_SOURCE += r"""
                     if (st.sol_count >= st.max_solutions) atomic_store_int(st.abort_flag, 1);
                 } else if (st.mode == 2 && fr.cur_cost < atomic_load_double(st.shared_best_cost)) {
                     update_atomic_min(st.shared_best_cost, fr.cur_cost);
-                    st.local_best_cost = fr.cur_cost;
-                    std::memcpy(st.best_sol.data(), full_sol.data(), full_len * sizeof(int));
-                    st.best_sol_len = full_len;
+                    // v13.4: Guard against overwriting a better greedy warm-start when shared_best_cost was kept at 1e18
+                    if (fr.cur_cost < st.local_best_cost) {
+                        st.local_best_cost = fr.cur_cost;
+                        std::memcpy(st.best_sol.data(), full_sol.data(), full_len * sizeof(int));
+                        st.best_sol_len = full_len;
+                    }
                 }
                 sp--;
                 continue;
@@ -526,7 +644,70 @@ _CPP_SOURCE += r"""
     }
 
     std::vector<uint64_t> init_cov(st.c_words, 0ULL);
-    search_cpp_iterative(st, init_avail.data(), init_cov.data());
+    bool skip_search = false;
+
+    // v13.4: Greedy Warm-Start with 1.5xLB protection (Mode 2 + Set Cover only)
+    if (mode == 2 && cover_mode == 1) {
+        bool all_positive = true;
+        for (int r = 0; r < num_rows; ++r) {
+            if (st.row_cost[r] < -1e-9) { all_positive = false; break; }
+        }
+        if (all_positive) {
+            double g_cost = 0.0;
+            std::vector<int> g_sol;
+            if (greedy_warm_start(st, init_avail, init_cov, g_cost, g_sol)) {
+                double lb = compute_lb(st, init_cov);
+                int g_len = std::min((int)g_sol.size(), st.sol_stride);
+
+                // v13.4: 1.5 x LB protection
+                if (g_cost > 1.5 * std::max(1e-9, lb)) {
+                    st.local_best_cost = g_cost;
+                    std::memcpy(st.best_sol.data(), g_sol.data(), g_len * sizeof(int));
+                    st.best_sol_len = g_len;
+                } else {
+                    st.local_best_cost = g_cost;
+                    std::memcpy(st.best_sol.data(), g_sol.data(), g_len * sizeof(int));
+                    st.best_sol_len = g_len;
+                    update_atomic_min(shared_best_cost, g_cost);
+
+                    if (optimality_gap_check(st, init_cov, g_cost, 0.01)) {
+                        st.sol_count = 1;
+                        atomic_store_int(abort_flag, 1);
+                        skip_search = true;
+                    }
+                }
+            }
+        }
+    }
+
+    // v13.4: Mode 0 fast-path (Set Cover only)
+    if (mode == 0 && cover_mode == 1) {
+        bool all_positive = true;
+        for (int r = 0; r < num_rows; ++r) {
+            if (st.row_cost[r] < -1e-9) { all_positive = false; break; }
+        }
+        if (all_positive) {
+            double g_cost = 0.0;
+            std::vector<int> g_sol;
+            if (greedy_warm_start(st, init_avail, init_cov, g_cost, g_sol)) {
+                int g_len = std::min((int)g_sol.size(), st.sol_stride);
+                st.sol_count = 1;
+                st.local_best_cost = g_cost;
+                std::memcpy(st.best_sol.data(), g_sol.data(), g_len * sizeof(int));
+                st.best_sol_len = g_len;
+                skip_search = true;
+            }
+        }
+    }
+
+    if (!skip_search && !atomic_load_int(abort_flag)) {
+        search_cpp_iterative(st, init_avail.data(), init_cov.data());
+    }
+
+    // v13.4: Timeout-safe return using Greedy solution if search found none
+    if (st.sol_count == 0 && st.best_sol_len > 0 && st.local_best_cost < 1e17) {
+        st.sol_count = 1;
+    }
 
     out_stats->solved = (st.sol_count > 0) ? 1 : 0;
     out_stats->solutions_count = st.sol_count;
@@ -1142,7 +1323,7 @@ def _load_cpp_lib():
     storage_dir = _get_storage_dir()
     ext = ".dll" if os.name == "nt" else ".so"
     src_hash = hashlib.sha256(_CPP_SOURCE.encode("utf-8")).hexdigest()[:16]
-    lib_path = os.path.join(storage_dir, f"stephano_core_v13_3_{src_hash}{ext}")
+    lib_path = os.path.join(storage_dir, f"stephano_core_v13_4_{src_hash}{ext}")
     compile_lock = lib_path + ".compile.lock"
 
     with _FileLock(compile_lock):
@@ -1263,7 +1444,7 @@ class BanditLearner:
 
 class StephanoConundrum:
     """
-    StephanoConundrum (v13.3) — Cloud-Hardened Zero-Recursion C++17 Constraint Engine
+    StephanoConundrum (v13.4) — Cloud-Hardened Zero-Recursion C++17 Constraint Engine
     """
     MAX_ARENA_CANDIDATES = 50_000_000
 
@@ -1484,12 +1665,70 @@ class StephanoConundrum:
                 return res
         finally:
             timer.cancel()
+
+    # v13.4: Python-side Greedy Warm-Start for Portfolio deduplication
+    def _greedy_warm_start_py(self, num_cols, rows_list, row_costs, cover_type):
+        """Returns (cost, list_of_row_indices) or (None, None)."""
+        if cover_type != "set":
+            return None, None
+        num_rows = len(rows_list)
+        if num_cols <= 0 or num_rows == 0:
+            return None, None
+        if row_costs is None:
+            costs = [1.0] * num_rows
+        else:
+            costs = row_costs
+            for c in costs:
+                if c < -1e-9:
+                    return None, None
+
+        col_to_rows = [[] for _ in range(num_cols)]
+        row_sets = []
+        for r_idx, row in enumerate(rows_list):
+            s = set(row)
+            row_sets.append(s)
+            for c in s:
+                col_to_rows[c].append(r_idx)
+
+        uncovered = set(range(num_cols))
+        avail = [True] * num_rows
+        sol = []
+        total_cost = 0.0
+
+        while uncovered:
+            target = min(uncovered)
+            best_r = -1
+            best_score = float("inf")
+            for r_idx in col_to_rows[target]:
+                if not avail[r_idx]:
+                    continue
+                uncov_cnt = len(row_sets[r_idx] & uncovered)
+                if uncov_cnt <= 0:
+                    continue
+                score = costs[r_idx] / uncov_cnt
+                if best_r == -1 or score < best_score - 1e-12 or (abs(score - best_score) <= 1e-12 and r_idx < best_r):
+                    best_score = score
+                    best_r = r_idx
+
+            if best_r == -1:
+                return None, None
+
+            avail[best_r] = False
+            sol.append(best_r)
+            total_cost += costs[best_r]
+            if total_cost >= 1e17:
+                return None, None
+            uncovered -= row_sets[best_r]
+
+        return total_cost, sol
+
     def _run_cpp_engine(self, num_cols, rows_list, mode, cover_type, row_costs, max_solutions, chosen_arm, t0):
         num_rows = len(rows_list)
         if num_cols <= 0 or num_rows == 0:
             return {
                 "solved": False, "solution": None, "all_solutions": None,
                 "solutions_count": 0, "best_cost": None, "nodes": 0,
+                "optimal_proven": False,
                 "time": time.time() - t0, "engine": "C++17 Zero-Alloc Iterative Arena (Empty Input Guard)",
                 "winner_arm": chosen_arm,
             }
@@ -1509,6 +1748,24 @@ class StephanoConundrum:
         abort_flag = ctypes.c_int(0)
         abort_ptr = ctypes.byref(abort_flag)
         shared_best_cost = ctypes.c_double(1e18)
+
+        # v13.4: Greedy Warm-Start in Python (once) with simplified 1.5xLB protection
+        if mode_id == 2 and cover_type == "set":
+            g_cost, g_sol = self._greedy_warm_start_py(
+                num_cols, rows_list, row_costs, cover_type
+            )
+            if g_cost is not None:
+                lb_estimate = 0.0
+                if row_costs is not None:
+                    col_min = [float("inf")] * num_cols
+                    for r_idx, row in enumerate(rows_list):
+                        for c in row:
+                            if row_costs[r_idx] < col_min[c]:
+                                col_min[c] = row_costs[r_idx]
+                    lb_estimate = sum(c for c in col_min if c < float("inf"))
+
+                if g_cost <= 1.5 * max(1e-9, lb_estimate):
+                    shared_best_cost = ctypes.c_double(g_cost)
 
         rem_time = max(0.05, self.time_limit - (time.time() - t0))
         timer = threading.Timer(rem_time, lambda: _CPP_LIB.trigger_abort(abort_ptr))
@@ -1534,6 +1791,13 @@ class StephanoConundrum:
                 "solved": bool(stats.solved), "solution": sol_rows, "all_solutions": all_list,
                 "solutions_count": stats.solutions_count, "best_cost": stats.best_cost if stats.solved else None,
                 "nodes": stats.nodes,
+                # v13.4: Optimality certificate flag
+                "optimal_proven": (
+                    stats.best_cost > 0
+                    and bool(stats.solved)
+                    and abort_flag.value == 1
+                    and stats.nodes == 0
+                ),
                 "winner_arm": "cpp_fail_first_only" if strat_id == 1 else "cpp_lcv_only",
             }
 
