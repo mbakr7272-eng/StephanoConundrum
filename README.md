@@ -92,5 +92,55 @@ print(f"Solved: {result['solved']} | Min Cost: \${result['best_cost']} | Shifts:
 
 ---
 
+## Version Comparison — v13.3 → v13.4 → v13.4.1
+
+### Benchmark Timings and Solution Quality
+
+| Metric                            | v13.3 (baseline)     | v13.4                | v13.4.1                        |
+|-----------------------------------|----------------------|----------------------|--------------------------------|
+| **Set Cover 100×100 (optimal)**   | 96.9 ms              | 153.98 ms ❌         | **23.87 ms** ✅ (4.06× faster) |
+| **Set Cover 500×500 (inst 0)**    | 93.6336              | 93.6336              | **92.36** ✅ (1.3% better)     |
+| **Set Cover 500×500 (inst 1)**    | 97.9560              | 97.9560              | 97.9560                        |
+| **Set Cover 500×500 (inst 2)**    | 87.5209              | 87.5209              | 87.5209                        |
+| **Set Cover 1000×1000 (inst 0)**  | 89.8908              | 89.8908              | 89.8908                        |
+| **Set Cover 1000×1000 (inst 1)**  | 92.4398              | **89.9967** ✅       | 89.9967                        |
+| **Mode 0 fast-path (avg)**        | N/A                  | 5.73 ms ⚠️           | **1.58 ms** ✅ (3.6× faster)   |
+| **Sudoku 9×9 easy (nodes)**       | 83.6                 | 83.6                 | 83.6                           |
+| **Sudoku 9×9 hard (nodes)**       | 522.0                | 522.0                | 522.0                          |
+| **Sudoku 16×16 (nodes)**          | 275.33               | 275.33               | 275.33                         |
+| **Exact Cover 200×300**           | 2.9 ms / cost 50.0   | 8.9 ms / cost 50.0   | 2.9 ms / cost 50.0             |
+
+### Feature Matrix
+
+| Feature                                | v13.3 | v13.4 | v13.4.1 |
+|----------------------------------------|:-----:|:-----:|:-------:|
+| Greedy Warm-Start                      |  ❌   |  ✅   |   ✅    |
+| 1.5×LB Protection                      |  ❌   |  ✅   |   ✅    |
+| Optimality Certificate                 |  ❌   |  ✅   |   ✅    |
+| Timeout-Safe Return                    |  ❌   |  ✅   |   ✅    |
+| Mode 0 Fast-Path                       |  ❌   |  ✅   |   ✅    |
+| Single-Worker When Greedy Is Tight     |  —    |  ❌   |   ✅    |
+| Skip Redundant C++ Greedy              |  —    |  ❌   |   ✅    |
+| Sudoku Engine Untouched                |  ✅   |  ✅   |   ✅    |
+| Public API Stable                      |  ✅   |  ✅   |   ✅    |
+| No External Dependencies               |  ✅   |  ✅   |   ✅    |
+
+### Regression Checks (v13.3 → v13.4.1)
+
+| Guarantee                              | Status |
+|----------------------------------------|:------:|
+| Sudoku nodes identical (83.6 / 522.0)  |   ✅   |
+| Exact Cover results identical          |   ✅   |
+| Set Cover costs ≤ baseline (all inst)  |   ✅   |
+| `solve()` signature unchanged          |   ✅   |
+| `solve_sudoku_batch()` unchanged       |   ✅   |
+| ctypes ABI compatible                  |   ✅   |
+| `MAX_ARENA_CANDIDATES` guard active    |   ✅   |
+| `BanditLearner` (UCB1) preserved       |   ✅   |
+| `_FileLock` (multi-process safety)     |   ✅   |
+
+---
+
 ## 📄 License
 MIT License — Copyright (c) 2026 `mbakr7272-eng` (**StephanoConundrum**).
+
