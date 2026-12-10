@@ -13,8 +13,8 @@ import threading
 import time
 import uuid
 
-# v13.4: Version identifier
-__version__ = "13.4"
+# v13.4.1: Version identifier
+__version__ = "13.4.1"
 
 _CPP_SOURCE = r"""
 #include <cstdint>
@@ -175,7 +175,7 @@ double compute_lb(const EngineState& st, const std::vector<uint64_t>& cov) {
     return lb;
 }
 
-// v13.4: Greedy warm-start heuristic on local copies (does not touch EngineState arenas/best_sol)
+// v13.4: Greedy warm-start heuristic on local copies
 bool greedy_warm_start(
     EngineState& st,
     const std::vector<uint64_t>& init_avail,
@@ -394,7 +394,6 @@ _CPP_SOURCE += r"""
                     if (st.sol_count >= st.max_solutions) atomic_store_int(st.abort_flag, 1);
                 } else if (st.mode == 2 && fr.cur_cost < atomic_load_double(st.shared_best_cost)) {
                     update_atomic_min(st.shared_best_cost, fr.cur_cost);
-                    // v13.4: Guard against overwriting a better greedy warm-start when shared_best_cost was kept at 1e18
                     if (fr.cur_cost < st.local_best_cost) {
                         st.local_best_cost = fr.cur_cost;
                         std::memcpy(st.best_sol.data(), full_sol.data(), full_len * sizeof(int));
@@ -646,34 +645,35 @@ _CPP_SOURCE += r"""
     std::vector<uint64_t> init_cov(st.c_words, 0ULL);
     bool skip_search = false;
 
-    // v13.4: Greedy Warm-Start with 1.5xLB protection (Mode 2 + Set Cover only)
+    // v13.4.1: Skip Greedy if bound already set externally
     if (mode == 2 && cover_mode == 1) {
-        bool all_positive = true;
-        for (int r = 0; r < num_rows; ++r) {
-            if (st.row_cost[r] < -1e-9) { all_positive = false; break; }
-        }
-        if (all_positive) {
-            double g_cost = 0.0;
-            std::vector<int> g_sol;
-            if (greedy_warm_start(st, init_avail, init_cov, g_cost, g_sol)) {
-                double lb = compute_lb(st, init_cov);
-                int g_len = std::min((int)g_sol.size(), st.sol_stride);
+        if (atomic_load_double(shared_best_cost) >= 1e17) {
+            bool all_positive = true;
+            for (int r = 0; r < num_rows; ++r) {
+                if (st.row_cost[r] < -1e-9) { all_positive = false; break; }
+            }
+            if (all_positive) {
+                double g_cost = 0.0;
+                std::vector<int> g_sol;
+                if (greedy_warm_start(st, init_avail, init_cov, g_cost, g_sol)) {
+                    double lb = compute_lb(st, init_cov);
+                    int g_len = std::min((int)g_sol.size(), st.sol_stride);
 
-                // v13.4: 1.5 x LB protection
-                if (g_cost > 1.5 * std::max(1e-9, lb)) {
-                    st.local_best_cost = g_cost;
-                    std::memcpy(st.best_sol.data(), g_sol.data(), g_len * sizeof(int));
-                    st.best_sol_len = g_len;
-                } else {
-                    st.local_best_cost = g_cost;
-                    std::memcpy(st.best_sol.data(), g_sol.data(), g_len * sizeof(int));
-                    st.best_sol_len = g_len;
-                    update_atomic_min(shared_best_cost, g_cost);
+                    if (g_cost > 1.5 * std::max(1e-9, lb)) {
+                        st.local_best_cost = g_cost;
+                        std::memcpy(st.best_sol.data(), g_sol.data(), g_len * sizeof(int));
+                        st.best_sol_len = g_len;
+                    } else {
+                        st.local_best_cost = g_cost;
+                        std::memcpy(st.best_sol.data(), g_sol.data(), g_len * sizeof(int));
+                        st.best_sol_len = g_len;
+                        update_atomic_min(shared_best_cost, g_cost);
 
-                    if (optimality_gap_check(st, init_cov, g_cost, 0.01)) {
-                        st.sol_count = 1;
-                        atomic_store_int(abort_flag, 1);
-                        skip_search = true;
+                        if (optimality_gap_check(st, init_cov, g_cost, 0.01)) {
+                            st.sol_count = 1;
+                            atomic_store_int(abort_flag, 1);
+                            skip_search = true;
+                        }
                     }
                 }
             }
@@ -1323,7 +1323,7 @@ def _load_cpp_lib():
     storage_dir = _get_storage_dir()
     ext = ".dll" if os.name == "nt" else ".so"
     src_hash = hashlib.sha256(_CPP_SOURCE.encode("utf-8")).hexdigest()[:16]
-    lib_path = os.path.join(storage_dir, f"stephano_core_v13_4_{src_hash}{ext}")
+    lib_path = os.path.join(storage_dir, f"stephano_core_v13_4_1_{src_hash}{ext}")
     compile_lock = lib_path + ".compile.lock"
 
     with _FileLock(compile_lock):
@@ -1444,7 +1444,7 @@ class BanditLearner:
 
 class StephanoConundrum:
     """
-    StephanoConundrum (v13.4) — Cloud-Hardened Zero-Recursion C++17 Constraint Engine
+    StephanoConundrum (v13.4.1) — Cloud-Hardened Zero-Recursion C++17 Constraint Engine
     """
     MAX_ARENA_CANDIDATES = 50_000_000
 
@@ -1541,6 +1541,7 @@ class StephanoConundrum:
             return res
 
         raise ValueError("Invalid problem format.")
+
     def solve_sudoku_batch(self, grids_list, num_threads=None, return_solutions=False):
         t0 = time.time()
         num_puzzles = len(grids_list)
@@ -1749,7 +1750,9 @@ class StephanoConundrum:
         abort_ptr = ctypes.byref(abort_flag)
         shared_best_cost = ctypes.c_double(1e18)
 
-        # v13.4: Greedy Warm-Start in Python (once) with simplified 1.5xLB protection
+        # v13.4.1: Greedy Warm-Start in Python once + greedy_tight flag to skip redundant portfolio/C++ Greedy
+        greedy_tight = False
+        g_cost, g_sol = None, None
         if mode_id == 2 and cover_type == "set":
             g_cost, g_sol = self._greedy_warm_start_py(
                 num_cols, rows_list, row_costs, cover_type
@@ -1766,6 +1769,7 @@ class StephanoConundrum:
 
                 if g_cost <= 1.5 * max(1e-9, lb_estimate):
                     shared_best_cost = ctypes.c_double(g_cost)
+                    greedy_tight = True
 
         rem_time = max(0.05, self.time_limit - (time.time() - t0))
         timer = threading.Timer(rem_time, lambda: _CPP_LIB.trigger_abort(abort_ptr))
@@ -1782,28 +1786,40 @@ class StephanoConundrum:
                 strat_id, max_solutions, abort_ptr, ctypes.byref(shared_best_cost),
                 ctypes.byref(stats), best_sol, ctypes.byref(best_len), all_sols, all_lens,
             )
-            sol_rows = sorted(best_sol[: best_len.value]) if stats.solved else None
+            solved = bool(stats.solved)
+            sol_rows = sorted(best_sol[: best_len.value]) if solved else None
+            best_cost = stats.best_cost if solved else None
+            sols_count = stats.solutions_count
+            opt_proven = (
+                stats.best_cost > 0
+                and solved
+                and abort_flag.value == 1
+                and stats.nodes == 0
+            )
+            # v13.4.1: If C++ skipped Greedy because Python set tight UB and found no strictly cheaper cover
+            if greedy_tight and not solved and g_sol is not None:
+                solved = True
+                sol_rows = sorted(g_sol)
+                best_cost = g_cost
+                sols_count = max(1, sols_count)
+                opt_proven = (abort_flag.value == 0 and g_cost > 0)
+
             all_list = (
                 [sorted(all_sols[i * sol_stride : i * sol_stride + all_lens[i]]) for i in range(min(stats.solutions_count, max_solutions))]
                 if (mode_id == 1 and stats.solved) else None
             )
             return {
-                "solved": bool(stats.solved), "solution": sol_rows, "all_solutions": all_list,
-                "solutions_count": stats.solutions_count, "best_cost": stats.best_cost if stats.solved else None,
+                "solved": solved, "solution": sol_rows, "all_solutions": all_list,
+                "solutions_count": sols_count, "best_cost": best_cost,
                 "nodes": stats.nodes,
-                # v13.4: Optimality certificate flag
-                "optimal_proven": (
-                    stats.best_cost > 0
-                    and bool(stats.solved)
-                    and abort_flag.value == 1
-                    and stats.nodes == 0
-                ),
+                "optimal_proven": opt_proven,
                 "winner_arm": "cpp_fail_first_only" if strat_id == 1 else "cpp_lcv_only",
             }
 
         try:
             timer.start()
-            if chosen_arm == "cpp_parallel_portfolio" and mode_id in (0, 2):
+            # v13.4.1: Single worker when greedy_tight is True
+            if chosen_arm == "cpp_parallel_portfolio" and mode_id in (0, 2) and not greedy_tight:
                 with ThreadPoolExecutor(max_workers=2) as ex:
                     futs = [ex.submit(worker, 0), ex.submit(worker, 1)]
                     results, winner = list(), None
