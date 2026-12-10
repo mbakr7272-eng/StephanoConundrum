@@ -928,7 +928,7 @@ void run_cpp_sudoku(
     st.restart_count = 0;
     st.rng_state = 0x9E3779B97F4A7C15ULL ^ (uint64_t)threshold;
     st.ALL_MASK = (N == 64) ? ~0ULL : ((1ULL << N) - 1ULL);
-    st.use_naked_pairs = (N >= 9 && N <= 64);
+    st.use_naked_pairs = (N >= 9 && N <= 25);
     st.nodes = 0; st.conflicts = 0; st.sol_count = 0;
     st.out_sols = out_sols; st.abort_flag = abort_flag;
 
@@ -978,7 +978,7 @@ void run_cpp_sudoku(
     }
 
     int restart_idx = 1;
-    long long base_unit = (N == 16 || N == 25) ? 5000LL : ((N >= 64) ? 48000LL : 1000000000LL);
+    long long base_unit = (N == 16 || N == 25 || N == 36) ? 5000LL : ((N >= 64) ? 50000LL : 1000000000LL);
 
     while (!atomic_load_int(st.abort_flag)) {
         st.board.assign(st.SIZE, st.ALL_MASK);
@@ -1334,10 +1334,10 @@ class StephanoConundrum:
             if row_costs is not None and len(row_costs) != num_rows:
                 raise ValueError(f"row_costs length ({len(row_costs)}) must match number of rows ({num_rows}).")
 
-            cleaned_problem = []
+            cleaned_problem = list()
             for r_idx, r in enumerate(problem):
                 seen = set()
-                clean_r = []
+                clean_r = list()
                 for c in r:
                     if not isinstance(c, int) or isinstance(c, bool) or c < 0 or c >= num_cols:
                         raise ValueError(f"Row {r_idx} contains out-of-bounds column index {c} (valid: 0..{num_cols - 1}).")
@@ -1404,7 +1404,7 @@ class StephanoConundrum:
         elapsed = time.time() - t0
         solutions = None
         if return_solutions:
-            solutions = []
+            solutions = list()
             for p in range(num_puzzles):
                 base = p * SIZE
                 solutions.append([[out_sols[base + r * N + c] for c in range(N)] for r in range(N)])
@@ -1442,7 +1442,7 @@ class StephanoConundrum:
                 N, c_grid, None, mode_id, eff_max, th,
                 abort_ptr, ctypes.byref(stats), out_sols,
             )
-            all_grids = []
+            all_grids = list()
             if stats.solved:
                 count = min(stats.solutions_count, eff_max)
                 for s in range(count):
@@ -1484,7 +1484,6 @@ class StephanoConundrum:
                 return res
         finally:
             timer.cancel()
-
     def _run_cpp_engine(self, num_cols, rows_list, mode, cover_type, row_costs, max_solutions, chosen_arm, t0):
         num_rows = len(rows_list)
         if num_cols <= 0 or num_rows == 0:
@@ -1499,7 +1498,7 @@ class StephanoConundrum:
         cover_mode_id = 1 if cover_type == "set" else 0
         sol_stride = num_cols + num_rows
 
-        flat_list, sizes_list = [], []
+        flat_list, sizes_list = list(), list()
         for r in rows_list:
             sizes_list.append(len(r))
             flat_list.extend(r)
@@ -1543,7 +1542,7 @@ class StephanoConundrum:
             if chosen_arm == "cpp_parallel_portfolio" and mode_id in (0, 2):
                 with ThreadPoolExecutor(max_workers=2) as ex:
                     futs = [ex.submit(worker, 0), ex.submit(worker, 1)]
-                    results, winner = [], None
+                    results, winner = list(), None
                     for fut in as_completed(futs):
                         r = fut.result()
                         results.append(r)
