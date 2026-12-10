@@ -1,3 +1,4 @@
+import atexit
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import ctypes
 import glob
@@ -13,8 +14,8 @@ import threading
 import time
 import uuid
 
-# v13.5: Version identifier (Multi-Heuristic Greedy + GRASP)
-__version__ = "13.5"
+# v13.5.1: Version identifier
+__version__ = "13.5.1"
 
 _CPP_SOURCE = r"""
 #include <cstdint>
@@ -956,7 +957,6 @@ _CPP_SOURCE += r"""
                     }
                 }
             } else if (num_cols >= 200) {
-                // v13.5: Python already ran multi-greedy and set tight UB; still run GRASP for large instances
                 int grasp_iters = (num_cols >= 500) ? 20 : 10;
                 double grasp_cost = 0.0;
                 std::vector<int> grasp_sol;
@@ -1625,7 +1625,7 @@ def _load_cpp_lib():
     storage_dir = _get_storage_dir()
     ext = ".dll" if os.name == "nt" else ".so"
     src_hash = hashlib.sha256(_CPP_SOURCE.encode("utf-8")).hexdigest()[:16]
-    lib_path = os.path.join(storage_dir, f"stephano_core_v13_5_{src_hash}{ext}")
+    lib_path = os.path.join(storage_dir, f"stephano_core_v13_5_1_{src_hash}{ext}")
     compile_lock = lib_path + ".compile.lock"
 
     with _FileLock(compile_lock):
@@ -1673,16 +1673,22 @@ def _load_cpp_lib():
     return lib
 
 _CPP_LIB = _load_cpp_lib()
+
 class BanditLearner:
     """
-    Self-Learning AI Layer (Discounted UCB1 Multi-Armed Bandit with Process-Safe Persistent Memory).
+    Self-Learning AI Layer (Discounted UCB1 Multi-Armed Bandit with Write-Behind Cache).
     """
     def __init__(self, memory_file="stephano_brain.json", discount=0.95):
         self.memory_path = os.path.join(_get_storage_dir(), memory_file)
         self.lock_path = self.memory_path + ".lock"
         self.discount = discount
-        self._thread_lock = threading.Lock()
+        self._thread_lock = threading.RLock()
         self.memory = self._load_unsafe()
+        # v13.5.1: Write-behind cache
+        self._dirty = False
+        self._update_count = 0
+        self._flush_interval = 10
+        atexit.register(self._flush)
 
     def _load_unsafe(self):
         if os.path.exists(self.memory_path):
@@ -1702,14 +1708,29 @@ class BanditLearner:
         except Exception:
             pass
 
+    def _flush_unlocked(self):
+        if not self._dirty:
+            return
+        try:
+            with _FileLock(self.lock_path):
+                self._save_unsafe()
+            self._dirty = False
+        except Exception:
+            pass
+
+    def _flush(self):
+        """v13.5.1: Write cached memory to disk under file lock."""
+        with self._thread_lock:
+            self._flush_unlocked()
+
     def select_arm(self, fingerprint, arms):
-        with self._thread_lock, _FileLock(self.lock_path):
-            self.memory = self._load_unsafe()
+        with self._thread_lock:
+            # v13.5.1: Use cached memory; no disk read on cache hit
             if fingerprint not in self.memory:
                 self.memory[fingerprint] = {
                     arm: {"pulls": 0.0, "reward_sum": 0.0} for arm in arms
                 }
-                self._save_unsafe()
+                self._dirty = True
             stats = self.memory[fingerprint]
             total_pulls = sum(stats[a]["pulls"] for a in arms)
 
@@ -1728,8 +1749,8 @@ class BanditLearner:
             return best_arm
 
     def update(self, fingerprint, arm, elapsed_time, solved):
-        with self._thread_lock, _FileLock(self.lock_path):
-            self.memory = self._load_unsafe()
+        with self._thread_lock:
+            # v13.5.1: Modify cached memory, defer disk write
             if fingerprint not in self.memory:
                 self.memory[fingerprint] = {}
             if arm not in self.memory[fingerprint]:
@@ -1742,11 +1763,15 @@ class BanditLearner:
             reward = 0.0 if not solved else (1.0 / (1.0 + elapsed_time * 10.0))
             self.memory[fingerprint][arm]["pulls"] += 1.0
             self.memory[fingerprint][arm]["reward_sum"] += reward
-            self._save_unsafe()
+            self._dirty = True
+            self._update_count += 1
+
+            if self._update_count % self._flush_interval == 0:
+                self._flush_unlocked()
 
 class StephanoConundrum:
     """
-    StephanoConundrum (v13.5) — Cloud-Hardened Zero-Recursion C++17 Constraint Engine
+    StephanoConundrum (v13.5.1) — Cloud-Hardened Zero-Recursion C++17 Constraint Engine
     """
     MAX_ARENA_CANDIDATES = 50_000_000
 
@@ -1969,7 +1994,6 @@ class StephanoConundrum:
         finally:
             timer.cancel()
 
-    # v13.5: Single-heuristic greedy in Python
     def _greedy_warm_start_py_h(self, num_cols, rows_list, row_costs, cover_type, heuristic_id):
         """Single-heuristic greedy. Returns (cost, sol) or (None, None)."""
         if cover_type != "set":
@@ -2030,17 +2054,12 @@ class StephanoConundrum:
 
         return total_cost, sol
 
-    # v13.5: Multi-heuristic greedy wrapper in Python
+    # v13.5.1: Single-heuristic greedy (heuristic 0: cost / uncovered)
     def _greedy_warm_start_py(self, num_cols, rows_list, row_costs, cover_type):
-        """Multi-heuristic greedy. Returns best (cost, sol) or (None, None)."""
-        best_cost, best_sol = None, None
-        for h in range(3):
-            c, s = self._greedy_warm_start_py_h(
-                num_cols, rows_list, row_costs, cover_type, h
-            )
-            if c is not None and (best_cost is None or c < best_cost - 1e-9):
-                best_cost, best_sol = c, s
-        return best_cost, best_sol
+        """Single-heuristic greedy (heuristic 0: cost / uncovered)."""
+        return self._greedy_warm_start_py_h(
+            num_cols, rows_list, row_costs, cover_type, 0
+        )
 
     def _run_cpp_engine(self, num_cols, rows_list, mode, cover_type, row_costs, max_solutions, chosen_arm, t0):
         num_rows = len(rows_list)
@@ -2069,7 +2088,6 @@ class StephanoConundrum:
         abort_ptr = ctypes.byref(abort_flag)
         shared_best_cost = ctypes.c_double(1e18)
 
-        # v13.4.1: Greedy Warm-Start in Python once + greedy_tight flag
         greedy_tight = False
         g_cost, g_sol = None, None
         if mode_id == 2 and cover_type == "set":
@@ -2115,12 +2133,12 @@ class StephanoConundrum:
                 and abort_flag.value == 1
                 and stats.nodes == 0
             )
+            # v13.5.1: Fallback preserves opt_proven as False (never fakes optimality proof)
             if greedy_tight and not solved and g_sol is not None:
                 solved = True
                 sol_rows = sorted(g_sol)
                 best_cost = g_cost
                 sols_count = max(1, sols_count)
-                opt_proven = (abort_flag.value == 0 and g_cost > 0)
 
             all_list = (
                 [sorted(all_sols[i * sol_stride : i * sol_stride + all_lens[i]]) for i in range(min(stats.solutions_count, max_solutions))]
