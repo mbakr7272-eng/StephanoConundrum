@@ -13,8 +13,8 @@ import threading
 import time
 import uuid
 
-# v13.4.1: Version identifier
-__version__ = "13.4.1"
+# v13.5: Version identifier (Multi-Heuristic Greedy + GRASP)
+__version__ = "13.5"
 
 _CPP_SOURCE = r"""
 #include <cstdint>
@@ -175,7 +175,7 @@ double compute_lb(const EngineState& st, const std::vector<uint64_t>& cov) {
     return lb;
 }
 
-// v13.4: Greedy warm-start heuristic on local copies
+// v13.4: Greedy warm-start heuristic on local copies (used by Mode 0 fast-path)
 bool greedy_warm_start(
     EngineState& st,
     const std::vector<uint64_t>& init_avail,
@@ -256,6 +256,260 @@ bool greedy_warm_start(
 
     out_cost = total_cost;
     out_sol = std::move(sol);
+    return true;
+}
+
+// v13.5: Single-heuristic greedy (0: cost/uncov, 1: -uncov, 2: cost)
+bool greedy_warm_start_with_heuristic(
+    EngineState& st,
+    const std::vector<uint64_t>& init_avail,
+    const std::vector<uint64_t>& init_cov,
+    int heuristic_id,
+    double& out_cost,
+    std::vector<int>& out_sol
+) {
+    std::vector<uint64_t> avail = init_avail;
+    std::vector<uint64_t> cov = init_cov;
+    std::vector<int> sol;
+    double total_cost = 0.0;
+    int c_words = st.c_words;
+    int r_words = st.r_words;
+
+    while (true) {
+        int target = -1;
+        for (int cw = 0; cw < c_words; ++cw) {
+            uint64_t rem = (~cov[cw]) & st.primary_mask[cw];
+            if (rem) {
+                target = (cw << 6) + ctz64(rem);
+                break;
+            }
+        }
+        if (target == -1) break;
+
+        int best_r = -1;
+        double best_score = 1e18;
+        const uint64_t* col_ptr = &st.col_rows[target * r_words];
+
+        for (int rw = 0; rw < r_words; ++rw) {
+            uint64_t v = avail[rw] & col_ptr[rw];
+            while (v) {
+                int bit = ctz64(v);
+                v &= (v - 1ULL);
+                int r_idx = (rw << 6) + bit;
+
+                int uncov_cnt = 0;
+                const uint64_t* rc_ptr = &st.row_cols[r_idx * c_words];
+                for (int k = 0; k < c_words; ++k) {
+                    uncov_cnt += popcnt64(rc_ptr[k] & ~cov[k] & st.primary_mask[k]);
+                }
+                if (uncov_cnt <= 0) continue;
+
+                double score;
+                if (heuristic_id == 0) {
+                    score = st.row_cost[r_idx] / (double)uncov_cnt;
+                } else if (heuristic_id == 1) {
+                    score = -(double)uncov_cnt;
+                } else {
+                    score = st.row_cost[r_idx];
+                }
+
+                if (best_r == -1 || score < best_score - 1e-12 || (std::abs(score - best_score) <= 1e-12 && r_idx < best_r)) {
+                    best_score = score;
+                    best_r = r_idx;
+                }
+            }
+        }
+
+        if (best_r == -1) return false;
+
+        sol.push_back(best_r);
+        total_cost += st.row_cost[best_r];
+        if (total_cost >= 1e17) return false;
+
+        const uint64_t* best_rc_ptr = &st.row_cols[best_r * c_words];
+        for (int k = 0; k < c_words; ++k) {
+            cov[k] |= best_rc_ptr[k];
+        }
+
+        if (st.cover_mode == 0) {
+            const uint64_t* r_conf_ptr = &st.row_conf[best_r * r_words];
+            for (int k = 0; k < r_words; ++k) {
+                avail[k] &= ~r_conf_ptr[k];
+            }
+        } else {
+            avail[best_r >> 6] &= ~(1ULL << (best_r & 63));
+        }
+    }
+
+    for (int cw = 0; cw < c_words; ++cw) {
+        if ((cov[cw] & st.primary_mask[cw]) != st.primary_mask[cw]) {
+            return false;
+        }
+    }
+
+    out_cost = total_cost;
+    out_sol = std::move(sol);
+    return true;
+}
+
+// v13.5: Multi-heuristic greedy (runs heuristics 0, 1, 2 and keeps cheapest)
+bool greedy_warm_start_multi(
+    EngineState& st,
+    const std::vector<uint64_t>& init_avail,
+    const std::vector<uint64_t>& init_cov,
+    double& out_cost,
+    std::vector<int>& out_sol
+) {
+    double best_cost = 1e18;
+    std::vector<int> best_sol;
+    bool found = false;
+
+    for (int h = 0; h < 3; ++h) {
+        double c = 0.0;
+        std::vector<int> s;
+        if (greedy_warm_start_with_heuristic(st, init_avail, init_cov, h, c, s)) {
+            if (!found || c < best_cost - 1e-9) {
+                best_cost = c;
+                best_sol = std::move(s);
+                found = true;
+            }
+        }
+    }
+
+    if (!found) return false;
+    out_cost = best_cost;
+    out_sol = std::move(best_sol);
+    return true;
+}
+
+// v13.5: GRASP (Greedy Randomized Adaptive Search Procedure) warm-start
+bool grasp_warm_start(
+    EngineState& st,
+    const std::vector<uint64_t>& init_avail,
+    const std::vector<uint64_t>& init_cov,
+    int iterations,
+    uint64_t rng_seed,
+    double& out_cost,
+    std::vector<int>& out_sol
+) {
+    double best_cost = 1e18;
+    std::vector<int> best_sol;
+    bool found = false;
+
+    uint64_t rng = rng_seed ? rng_seed : 0x9E3779B97F4A7C15ULL;
+    auto next_rand = [&]() -> uint64_t {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        return rng;
+    };
+
+    int c_words = st.c_words;
+    int r_words = st.r_words;
+    std::vector<Cand> cands;
+    cands.reserve(st.num_rows);
+
+    for (int iter = 0; iter < iterations; ++iter) {
+        std::vector<uint64_t> avail = init_avail;
+        std::vector<uint64_t> cov = init_cov;
+        std::vector<int> sol;
+        double total_cost = 0.0;
+        bool failed = false;
+
+        while (true) {
+            int target = -1;
+            for (int cw = 0; cw < c_words; ++cw) {
+                uint64_t rem = (~cov[cw]) & st.primary_mask[cw];
+                if (rem) {
+                    target = (cw << 6) + ctz64(rem);
+                    break;
+                }
+            }
+            if (target == -1) break;
+
+            cands.clear();
+            const uint64_t* col_ptr = &st.col_rows[target * r_words];
+            for (int rw = 0; rw < r_words; ++rw) {
+                uint64_t v = avail[rw] & col_ptr[rw];
+                while (v) {
+                    int bit = ctz64(v);
+                    v &= (v - 1ULL);
+                    int r_idx = (rw << 6) + bit;
+
+                    int uncov_cnt = 0;
+                    const uint64_t* rc_ptr = &st.row_cols[r_idx * c_words];
+                    for (int k = 0; k < c_words; ++k) {
+                        uncov_cnt += popcnt64(rc_ptr[k] & ~cov[k] & st.primary_mask[k]);
+                    }
+                    if (uncov_cnt <= 0) continue;
+
+                    double score = st.row_cost[r_idx] / (double)uncov_cnt;
+                    cands.push_back({score, r_idx});
+                }
+            }
+
+            if (cands.empty()) {
+                failed = true;
+                break;
+            }
+
+            int k_short = std::min((int)cands.size(), 3);
+            std::partial_sort(
+                cands.begin(),
+                cands.begin() + k_short,
+                cands.end(),
+                [](const Cand& a, const Cand& b) {
+                    if (std::abs(a.key - b.key) > 1e-12) return a.key < b.key;
+                    return a.r_idx < b.r_idx;
+                }
+            );
+
+            int pick = (int)(next_rand() % (uint64_t)k_short);
+            int chosen_r = cands[pick].r_idx;
+
+            sol.push_back(chosen_r);
+            total_cost += st.row_cost[chosen_r];
+            if (total_cost >= 1e17) {
+                failed = true;
+                break;
+            }
+
+            const uint64_t* chosen_rc_ptr = &st.row_cols[chosen_r * c_words];
+            for (int k = 0; k < c_words; ++k) {
+                cov[k] |= chosen_rc_ptr[k];
+            }
+
+            if (st.cover_mode == 0) {
+                const uint64_t* r_conf_ptr = &st.row_conf[chosen_r * r_words];
+                for (int k = 0; k < r_words; ++k) {
+                    avail[k] &= ~r_conf_ptr[k];
+                }
+            } else {
+                avail[chosen_r >> 6] &= ~(1ULL << (chosen_r & 63));
+            }
+        }
+
+        if (failed) continue;
+
+        bool all_ok = true;
+        for (int cw = 0; cw < c_words; ++cw) {
+            if ((cov[cw] & st.primary_mask[cw]) != st.primary_mask[cw]) {
+                all_ok = false;
+                break;
+            }
+        }
+        if (!all_ok) continue;
+
+        if (!found || total_cost < best_cost - 1e-9) {
+            best_cost = total_cost;
+            best_sol = std::move(sol);
+            found = true;
+        }
+    }
+
+    if (!found) return false;
+    out_cost = best_cost;
+    out_sol = std::move(best_sol);
     return true;
 }
 
@@ -645,17 +899,42 @@ _CPP_SOURCE += r"""
     std::vector<uint64_t> init_cov(st.c_words, 0ULL);
     bool skip_search = false;
 
-    // v13.4.1: Skip Greedy if bound already set externally
+    // v13.5: Multi-Heuristic Greedy + GRASP warm-start (Mode 2 + Set Cover only)
     if (mode == 2 && cover_mode == 1) {
-        if (atomic_load_double(shared_best_cost) >= 1e17) {
-            bool all_positive = true;
-            for (int r = 0; r < num_rows; ++r) {
-                if (st.row_cost[r] < -1e-9) { all_positive = false; break; }
-            }
-            if (all_positive) {
+        bool all_positive = true;
+        for (int r = 0; r < num_rows; ++r) {
+            if (st.row_cost[r] < -1e-9) { all_positive = false; break; }
+        }
+        if (all_positive) {
+            double ext_bound = atomic_load_double(shared_best_cost);
+            if (ext_bound >= 1e17) {
+                bool found = false;
                 double g_cost = 0.0;
                 std::vector<int> g_sol;
-                if (greedy_warm_start(st, init_avail, init_cov, g_cost, g_sol)) {
+
+                // Step 1: Multi-heuristic greedy (3 heuristics)
+                if (greedy_warm_start_multi(st, init_avail, init_cov, g_cost, g_sol)) {
+                    found = true;
+                }
+
+                // Step 2: GRASP (only for larger problems num_cols >= 200)
+                if (num_cols >= 200) {
+                    int grasp_iters = (num_cols >= 500) ? 20 : 10;
+                    double grasp_cost = 0.0;
+                    std::vector<int> grasp_sol;
+                    uint64_t grasp_seed = 0x9E3779B97F4A7C15ULL
+                                        ^ ((uint64_t)num_cols << 32)
+                                        ^ (uint64_t)num_rows;
+                    if (grasp_warm_start(st, init_avail, init_cov, grasp_iters, grasp_seed, grasp_cost, grasp_sol)) {
+                        if (!found || grasp_cost < g_cost - 1e-9) {
+                            found = true;
+                            g_cost = grasp_cost;
+                            g_sol = std::move(grasp_sol);
+                        }
+                    }
+                }
+
+                if (found) {
                     double lb = compute_lb(st, init_cov);
                     int g_len = std::min((int)g_sol.size(), st.sol_stride);
 
@@ -670,6 +949,29 @@ _CPP_SOURCE += r"""
                         update_atomic_min(shared_best_cost, g_cost);
 
                         if (optimality_gap_check(st, init_cov, g_cost, 0.01)) {
+                            st.sol_count = 1;
+                            atomic_store_int(abort_flag, 1);
+                            skip_search = true;
+                        }
+                    }
+                }
+            } else if (num_cols >= 200) {
+                // v13.5: Python already ran multi-greedy and set tight UB; still run GRASP for large instances
+                int grasp_iters = (num_cols >= 500) ? 20 : 10;
+                double grasp_cost = 0.0;
+                std::vector<int> grasp_sol;
+                uint64_t grasp_seed = 0x9E3779B97F4A7C15ULL
+                                    ^ ((uint64_t)num_cols << 32)
+                                    ^ (uint64_t)num_rows;
+                if (grasp_warm_start(st, init_avail, init_cov, grasp_iters, grasp_seed, grasp_cost, grasp_sol)) {
+                    if (grasp_cost < atomic_load_double(shared_best_cost) - 1e-9) {
+                        int g_len = std::min((int)grasp_sol.size(), st.sol_stride);
+                        st.local_best_cost = grasp_cost;
+                        std::memcpy(st.best_sol.data(), grasp_sol.data(), g_len * sizeof(int));
+                        st.best_sol_len = g_len;
+                        update_atomic_min(shared_best_cost, grasp_cost);
+
+                        if (optimality_gap_check(st, init_cov, grasp_cost, 0.01)) {
                             st.sol_count = 1;
                             atomic_store_int(abort_flag, 1);
                             skip_search = true;
@@ -704,7 +1006,7 @@ _CPP_SOURCE += r"""
         search_cpp_iterative(st, init_avail.data(), init_cov.data());
     }
 
-    // v13.4: Timeout-safe return using Greedy solution if search found none
+    // v13.4: Timeout-safe return using Greedy/GRASP solution if search found none
     if (st.sol_count == 0 && st.best_sol_len > 0 && st.local_best_cost < 1e17) {
         st.sol_count = 1;
     }
@@ -1323,7 +1625,7 @@ def _load_cpp_lib():
     storage_dir = _get_storage_dir()
     ext = ".dll" if os.name == "nt" else ".so"
     src_hash = hashlib.sha256(_CPP_SOURCE.encode("utf-8")).hexdigest()[:16]
-    lib_path = os.path.join(storage_dir, f"stephano_core_v13_4_1_{src_hash}{ext}")
+    lib_path = os.path.join(storage_dir, f"stephano_core_v13_5_{src_hash}{ext}")
     compile_lock = lib_path + ".compile.lock"
 
     with _FileLock(compile_lock):
@@ -1444,7 +1746,7 @@ class BanditLearner:
 
 class StephanoConundrum:
     """
-    StephanoConundrum (v13.4.1) — Cloud-Hardened Zero-Recursion C++17 Constraint Engine
+    StephanoConundrum (v13.5) — Cloud-Hardened Zero-Recursion C++17 Constraint Engine
     """
     MAX_ARENA_CANDIDATES = 50_000_000
 
@@ -1667,9 +1969,9 @@ class StephanoConundrum:
         finally:
             timer.cancel()
 
-    # v13.4: Python-side Greedy Warm-Start for Portfolio deduplication
-    def _greedy_warm_start_py(self, num_cols, rows_list, row_costs, cover_type):
-        """Returns (cost, list_of_row_indices) or (None, None)."""
+    # v13.5: Single-heuristic greedy in Python
+    def _greedy_warm_start_py_h(self, num_cols, rows_list, row_costs, cover_type, heuristic_id):
+        """Single-heuristic greedy. Returns (cost, sol) or (None, None)."""
         if cover_type != "set":
             return None, None
         num_rows = len(rows_list)
@@ -1706,7 +2008,12 @@ class StephanoConundrum:
                 uncov_cnt = len(row_sets[r_idx] & uncovered)
                 if uncov_cnt <= 0:
                     continue
-                score = costs[r_idx] / uncov_cnt
+                if heuristic_id == 0:
+                    score = costs[r_idx] / uncov_cnt
+                elif heuristic_id == 1:
+                    score = -uncov_cnt
+                else:
+                    score = costs[r_idx]
                 if best_r == -1 or score < best_score - 1e-12 or (abs(score - best_score) <= 1e-12 and r_idx < best_r):
                     best_score = score
                     best_r = r_idx
@@ -1722,6 +2029,18 @@ class StephanoConundrum:
             uncovered -= row_sets[best_r]
 
         return total_cost, sol
+
+    # v13.5: Multi-heuristic greedy wrapper in Python
+    def _greedy_warm_start_py(self, num_cols, rows_list, row_costs, cover_type):
+        """Multi-heuristic greedy. Returns best (cost, sol) or (None, None)."""
+        best_cost, best_sol = None, None
+        for h in range(3):
+            c, s = self._greedy_warm_start_py_h(
+                num_cols, rows_list, row_costs, cover_type, h
+            )
+            if c is not None and (best_cost is None or c < best_cost - 1e-9):
+                best_cost, best_sol = c, s
+        return best_cost, best_sol
 
     def _run_cpp_engine(self, num_cols, rows_list, mode, cover_type, row_costs, max_solutions, chosen_arm, t0):
         num_rows = len(rows_list)
@@ -1750,7 +2069,7 @@ class StephanoConundrum:
         abort_ptr = ctypes.byref(abort_flag)
         shared_best_cost = ctypes.c_double(1e18)
 
-        # v13.4.1: Greedy Warm-Start in Python once + greedy_tight flag to skip redundant portfolio/C++ Greedy
+        # v13.4.1: Greedy Warm-Start in Python once + greedy_tight flag
         greedy_tight = False
         g_cost, g_sol = None, None
         if mode_id == 2 and cover_type == "set":
@@ -1796,7 +2115,6 @@ class StephanoConundrum:
                 and abort_flag.value == 1
                 and stats.nodes == 0
             )
-            # v13.4.1: If C++ skipped Greedy because Python set tight UB and found no strictly cheaper cover
             if greedy_tight and not solved and g_sol is not None:
                 solved = True
                 sol_rows = sorted(g_sol)
@@ -1818,7 +2136,6 @@ class StephanoConundrum:
 
         try:
             timer.start()
-            # v13.4.1: Single worker when greedy_tight is True
             if chosen_arm == "cpp_parallel_portfolio" and mode_id in (0, 2) and not greedy_tight:
                 with ThreadPoolExecutor(max_workers=2) as ex:
                     futs = [ex.submit(worker, 0), ex.submit(worker, 1)]
