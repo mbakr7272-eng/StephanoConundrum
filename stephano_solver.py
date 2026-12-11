@@ -14,7 +14,7 @@ import threading
 import time
 import uuid
 
-__version__ = "13.6"
+__version__ = "13.6.1"
 
 _CPP_SOURCE = r"""
 #include <cstdint>
@@ -1115,6 +1115,10 @@ struct SudokuCppState {
     int* out_sols;
     volatile int* abort_flag;
 
+    // v13.6.1: Diagonal / Sudoku X variant support
+    int variant = 0;                     // 0 = classic, 1 = diagonal (X)
+    std::vector<uint8_t> cell_u3;        // per-cell diagonal membership (0/1/2/3 bitmask)
+
     // v13.6.2: propagate counter for advanced techniques throttling
     int propagate_counter = 0;
     int s2_s4_s5_interval = 50;
@@ -1142,6 +1146,18 @@ inline void mark_cell_dirty(SudokuCppState& st, int cell_idx) {
     st.dirty_units[u0 >> 6] |= (1ULL << (u0 & 63));
     st.dirty_units[u1 >> 6] |= (1ULL << (u1 & 63));
     st.dirty_units[u2 >> 6] |= (1ULL << (u2 & 63));
+    // v13.6.1: diagonal units (variant=1 only)
+    if (st.variant == 1) {
+        int u3 = st.cell_u3[cell_idx];
+        if (u3 & 1) {
+            int di = 3 * st.N;
+            st.dirty_units[di >> 6] |= (1ULL << (di & 63));
+        }
+        if (u3 & 2) {
+            int di = 3 * st.N + 1;
+            st.dirty_units[di >> 6] |= (1ULL << (di & 63));
+        }
+    }
 }
 
 inline void sdk_undo(SudokuCppState& st, size_t saved_len) {
@@ -1157,6 +1173,12 @@ inline void sdk_record_fail(SudokuCppState& st, int cell_idx) {
     st.unit_w[st.cell_u0[cell_idx]] += 1.0;
     st.unit_w[st.cell_u1[cell_idx]] += 1.0;
     st.unit_w[st.cell_u2[cell_idx]] += 1.0;
+    // v13.6.1: diagonal units fail weight (variant=1 only)
+    if (st.variant == 1) {
+        int u3 = st.cell_u3[cell_idx];
+        if (u3 & 1) st.unit_w[3 * st.N] += 1.0;
+        if (u3 & 2) st.unit_w[3 * st.N + 1] += 1.0;
+    }
     if ((st.conflicts & 255) == 0) {
         for (double& w : st.unit_w) w = 1.0 + (w - 1.0) * 0.92;
     }
@@ -1212,8 +1234,11 @@ bool sdk_propagate(SudokuCppState& st) {
         if (atomic_load_int(st.abort_flag) || st.hit_restart) return false;
         ch = false;
 
-        for (int w = 0; w < 3; ++w) {
+        // v13.6.1: Scan 4 words when diagonal variant=1, else 3 words (zero overhead for classic)
+        int n_w = (st.variant == 1) ? 4 : 3;
+        for (int w = 0; w < n_w; ++w) {
             uint64_t mask = st.dirty_units[w];
+            if (!mask) continue;
             st.dirty_units[w] = 0ULL;
 
             while (mask) {
@@ -1489,9 +1514,14 @@ void sdk_search_iterative(SudokuCppState& st) {
                 if (m & (m - 1ULL)) {
                     int cnt = popcnt64(m);
                     int sp_w = use_jitter ? (int)(st.next_rand() & 1023ULL) : st.spatial_w[i];
-                    double pri = use_wdeg
-                        ? ((double)cnt / (st.unit_w[st.cell_u0[i]] + st.unit_w[st.cell_u1[i]] + st.unit_w[st.cell_u2[i]]))
-                        : (double)cnt;
+                    // v13.6.1: Include diagonal unit weights when variant=1
+                    double wsum = st.unit_w[st.cell_u0[i]] + st.unit_w[st.cell_u1[i]] + st.unit_w[st.cell_u2[i]];
+                    if (st.variant == 1) {
+                        int u3 = st.cell_u3[i];
+                        if (u3 & 1) wsum += st.unit_w[3 * st.N];
+                        if (u3 & 2) wsum += st.unit_w[3 * st.N + 1];
+                    }
+                    double pri = use_wdeg ? ((double)cnt / wsum) : (double)cnt;
                     if (pri < best_primary - 1e-12 || (std::abs(pri - best_primary) <= 1e-12 && sp_w < best_secondary)) {
                         best_primary = pri;
                         best_secondary = sp_w;
@@ -1563,7 +1593,9 @@ void sdk_search_iterative(SudokuCppState& st) {
     }
 }
 
-void run_cpp_sudoku(
+// v13.6.1: Unified Sudoku solver helper supporting classic (0) and diagonal (1)
+void _run_cpp_sudoku_impl(
+    int variant,
     int N, const int* raw_grid, const int* spatial_weights_in,
     int mode, int max_solutions, int threshold,
     volatile int* abort_flag, SolveStats* out_stats, int* out_sols
@@ -1579,6 +1611,7 @@ void run_cpp_sudoku(
     st.N = N; st.B = B; st.SIZE = N * N; st.mode = mode;
     st.max_solutions = max_solutions; st.threshold = threshold;
     st.restart_count = 0;
+    st.variant = variant;
 
     // v13.6: Diversify RNG per thread (S1)
     uint64_t thread_hash = (uint64_t)std::hash<std::thread::id>{}(
@@ -1605,8 +1638,9 @@ void run_cpp_sudoku(
         compute_spatial_weights_cpp(N, raw_grid, st.spatial_w);
     }
 
-    int total_units = 3 * N;
-    st.units.resize(total_units); st.unit_w.assign(total_units, 1.0);
+    int base_units = 3 * N;
+    int total_units = base_units + ((variant == 1) ? 2 : 0);
+    st.units.resize(total_units);
     st.cell_u0.resize(st.SIZE); st.cell_u1.resize(st.SIZE); st.cell_u2.resize(st.SIZE);
     st.peers.resize(st.SIZE);
 
@@ -1623,6 +1657,18 @@ void run_cpp_sudoku(
         }
     }
 
+    if (variant == 1) {
+        for (int i = 0; i < N; ++i) st.units[base_units].push_back(i * N + i);
+        for (int i = 0; i < N; ++i) st.units[base_units + 1].push_back(i * N + (N - 1 - i));
+    }
+    st.unit_w.assign(total_units, 1.0);
+
+    st.cell_u3.assign(st.SIZE, 0);
+    if (variant == 1) {
+        for (int i = 0; i < N; ++i) st.cell_u3[i * N + i] |= 1;
+        for (int i = 0; i < N; ++i) st.cell_u3[i * N + (N - 1 - i)] |= 2;
+    }
+
     for (int i = 0; i < st.SIZE; ++i) {
         int r = i / N, c = i % N;
         int br = r / st.B, bc = c / st.B;
@@ -1637,6 +1683,20 @@ void run_cpp_sudoku(
             for (int dc = 0; dc < st.B; ++dc) {
                 int idx = (br * st.B + dr) * N + (bc * st.B + dc);
                 if (idx != i) p.push_back(idx);
+            }
+        }
+        if (variant == 1) {
+            if (st.cell_u3[i] & 1) {
+                for (int k = 0; k < N; ++k) {
+                    int idx = k * N + k;
+                    if (idx != i) p.push_back(idx);
+                }
+            }
+            if (st.cell_u3[i] & 2) {
+                for (int k = 0; k < N; ++k) {
+                    int idx = k * N + (N - 1 - k);
+                    if (idx != i) p.push_back(idx);
+                }
             }
         }
         std::sort(p.begin(), p.end());
@@ -1678,6 +1738,25 @@ void run_cpp_sudoku(
     out_stats->solutions_count = st.sol_count;
     out_stats->nodes = st.nodes;
     out_stats->best_cost = 0.0;
+}
+
+void run_cpp_sudoku(
+    int N, const int* raw_grid, const int* spatial_weights_in,
+    int mode, int max_solutions, int threshold,
+    volatile int* abort_flag, SolveStats* out_stats, int* out_sols
+) {
+    _run_cpp_sudoku_impl(0, N, raw_grid, spatial_weights_in, mode,
+                         max_solutions, threshold, abort_flag, out_stats, out_sols);
+}
+
+// v13.6.1: Exported variant entry point (0 = classic, 1 = diagonal / X)
+void run_cpp_sudoku_variant(
+    int N, const int* raw_grid, const int* spatial_weights_in,
+    int mode, int max_solutions, int threshold, int variant,
+    volatile int* abort_flag, SolveStats* out_stats, int* out_sols
+) {
+    _run_cpp_sudoku_impl(variant, N, raw_grid, spatial_weights_in, mode,
+                         max_solutions, threshold, abort_flag, out_stats, out_sols);
 }
 
 void run_cpp_sudoku_batch(
@@ -1809,7 +1888,7 @@ def _load_cpp_lib():
     storage_dir = _get_storage_dir()
     ext = ".dll" if os.name == "nt" else ".so"
     src_hash = hashlib.sha256(_CPP_SOURCE.encode("utf-8")).hexdigest()[:16]
-    lib_path = os.path.join(storage_dir, f"stephano_core_v13_6_2_{src_hash}{ext}")
+    lib_path = os.path.join(storage_dir, f"stephano_core_v13_6_1_{src_hash}{ext}")
     compile_lock = lib_path + ".compile.lock"
 
     with _FileLock(compile_lock):
@@ -1847,6 +1926,12 @@ def _load_cpp_lib():
     lib.run_cpp_sudoku.argtypes = [
         ctypes.c_int, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
         ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ctypes.POINTER(ctypes.c_int), ctypes.POINTER(_SolveStats), ctypes.POINTER(ctypes.c_int),
+    ]
+    # v13.6.1: Variant Sudoku entry point
+    lib.run_cpp_sudoku_variant.argtypes = [
+        ctypes.c_int, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
         ctypes.POINTER(ctypes.c_int), ctypes.POINTER(_SolveStats), ctypes.POINTER(ctypes.c_int),
     ]
     lib.run_cpp_sudoku_batch.argtypes = [
@@ -1951,7 +2036,7 @@ class BanditLearner:
 
 class StephanoConundrum:
     """
-    StephanoConundrum (v13.6.2) — Cloud-Hardened Zero-Recursion C++17 Constraint Engine
+    StephanoConundrum (v13.6.1) — Cloud-Hardened Zero-Recursion C++17 Constraint Engine
     """
     MAX_ARENA_CANDIDATES = 50_000_000
 
@@ -1976,6 +2061,21 @@ class StephanoConundrum:
                     raise ValueError(f"Cell ({r_idx}, {c_idx}) has invalid value {val}. Allowed range: 0..{N}.")
         return N
 
+    def _validate_diagonal_initial(self, grid, N):
+        """Ensure no duplicate non-zero values on main/anti-diagonal."""
+        seen_main, seen_anti = set(), set()
+        for i in range(N):
+            v1 = grid[i][i]
+            if v1 != 0:
+                if v1 in seen_main:
+                    raise ValueError(f"Duplicate value {v1} on main diagonal")
+                seen_main.add(v1)
+            v2 = grid[i][N - 1 - i]
+            if v2 != 0:
+                if v2 in seen_anti:
+                    raise ValueError(f"Duplicate value {v2} on anti-diagonal")
+                seen_anti.add(v2)
+
     def solve(
         self,
         problem,
@@ -1984,6 +2084,7 @@ class StephanoConundrum:
         row_costs=None,
         max_solutions=100,
         cover_type="exact",
+        variant=None,
     ):
         t0 = time.time()
         if max_solutions < 1:
@@ -1996,16 +2097,28 @@ class StephanoConundrum:
             and isinstance(problem[0], (list, tuple))
         ):
             N = self._validate_sudoku_grid(problem)
+            if variant is None or variant == "classic":
+                variant_id = 0
+            elif variant in ("diagonal", "x"):
+                variant_id = 1
+            else:
+                raise ValueError(f"Unknown sudoku variant: {variant!r}")
+
+            if variant_id == 1:
+                self._validate_diagonal_initial(problem, N)
+
             fp = f"sudoku_{N}x{N}_mode_{mode}"
             arms = ("cpp_spatial_portfolio", "spatial_lcv_th12", "conflict_wdeg_th3")
             chosen_arm = self.brain.select_arm(fp, arms)
-            res = self._solve_sudoku_cpp(problem, mode, max_solutions, chosen_arm, t0)
+            res = self._solve_sudoku_cpp(problem, mode, max_solutions, chosen_arm, t0, variant_id)
             actual_arm = res.pop("winner_arm", chosen_arm)
             self.brain.update(fp, actual_arm, res["time"], res["solved"])
             res["ai_decision"] = f"Bandit Selected '{chosen_arm}' (Winner: '{actual_arm}') for [{fp}]"
             return res
 
         if num_cols is not None:
+            if variant is not None and variant != "classic":
+                raise ValueError("variant only applies to Sudoku, not Cover problems")
             if not isinstance(num_cols, int) or isinstance(num_cols, bool) or num_cols <= 0:
                 raise ValueError("num_cols must be a positive integer.")
             if not isinstance(problem, (list, tuple)):
@@ -2049,7 +2162,20 @@ class StephanoConundrum:
 
         raise ValueError("Invalid problem format.")
 
-    def solve_sudoku_batch(self, grids_list, num_threads=None, return_solutions=False):
+    def solve_sudoku_batch(self, grids_list, num_threads=None, return_solutions=False, variant=None):
+        if variant is None or variant == "classic":
+            variant_id = 0
+        elif variant in ("diagonal", "x"):
+            variant_id = 1
+        else:
+            raise ValueError(f"Unknown sudoku variant: {variant!r}")
+
+        if variant_id == 1:
+            raise NotImplementedError(
+                "solve_sudoku_batch with diagonal variant is not supported in v13.6.1. "
+                "Use solve() with variant='diagonal' for individual puzzles."
+            )
+
         t0 = time.time()
         num_puzzles = len(grids_list)
         if num_puzzles == 0:
@@ -2109,7 +2235,7 @@ class StephanoConundrum:
             "solutions": solutions,
         }
 
-    def _solve_sudoku_cpp(self, raw_grid, mode, max_solutions, chosen_arm, t0):
+    def _solve_sudoku_cpp(self, raw_grid, mode, max_solutions, chosen_arm, t0, variant_id=0):
         N = len(raw_grid)
         SIZE = N * N
         mode_id = 0 if mode == "first" else 1
@@ -2127,10 +2253,16 @@ class StephanoConundrum:
         def worker(th):
             stats = _SolveStats()
             out_sols = (ctypes.c_int * (eff_max * SIZE))()
-            _CPP_LIB.run_cpp_sudoku(
-                N, c_grid, None, mode_id, eff_max, th,
-                abort_ptr, ctypes.byref(stats), out_sols,
-            )
+            if variant_id == 0:
+                _CPP_LIB.run_cpp_sudoku(
+                    N, c_grid, None, mode_id, eff_max, th,
+                    abort_ptr, ctypes.byref(stats), out_sols,
+                )
+            else:
+                _CPP_LIB.run_cpp_sudoku_variant(
+                    N, c_grid, None, mode_id, eff_max, th, variant_id,
+                    abort_ptr, ctypes.byref(stats), out_sols,
+                )
             all_grids = list()
             if stats.solved:
                 count = min(stats.solutions_count, eff_max)
@@ -2149,6 +2281,7 @@ class StephanoConundrum:
 
         try:
             timer.start()
+            vlabel = "Diagonal" if variant_id == 1 else "Spatial"
             if chosen_arm == "cpp_spatial_portfolio" and mode_id == 0:
                 with ThreadPoolExecutor(max_workers=4) as ex:
                     futs = [
@@ -2168,13 +2301,13 @@ class StephanoConundrum:
                         winner = futs[0].result()
                         winner["winner_arm"] = chosen_arm
                     winner["time"] = time.time() - t0
-                    winner["engine"] = f"C++17 Iterative Spatial Portfolio 4W ({N}x{N})"
+                    winner["engine"] = f"C++17 Iterative {vlabel} Portfolio 4W ({N}x{N})"
                     return winner
             else:
                 th = 12 if chosen_arm != "conflict_wdeg_th3" else 3
                 res = worker(th)
                 res["time"] = time.time() - t0
-                res["engine"] = f"C++17 Iterative Spatial Sudoku ({N}x{N}, th={th})"
+                res["engine"] = f"C++17 Iterative {vlabel} Sudoku ({N}x{N}, th={th})"
                 return res
         finally:
             timer.cancel()
