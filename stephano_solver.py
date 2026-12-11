@@ -14,7 +14,8 @@ import threading
 import time
 import uuid
 
-__version__ = "13.6.1"
+# v13.7.1: Version identifier (reduced_cost_fixing cov_with_r bugfix)
+__version__ = "13.7.1"
 
 _CPP_SOURCE = r"""
 #include <cstdint>
@@ -93,6 +94,11 @@ struct EngineState {
     std::vector<uint64_t> avail_arena;
     std::vector<uint64_t> cov_arena;
     std::vector<Cand> cand_arena;
+
+    // v13.7: Scratch buffers for zero-alloc Dual-Ascent LB
+    mutable std::vector<double> lb_slack;
+    mutable std::vector<double> lb_uc;
+    mutable std::vector<int> lb_row_uncov;
 };
 """
 _CPP_SOURCE += r"""
@@ -161,7 +167,7 @@ void finalize_solution_rows(EngineState& st, const uint64_t* cov, const int* cur
     }
 }
 
-// v13.4: Compute additive lower bound over uncovered primary columns
+// v13.4: Helper additive lower bound over uncovered primary columns
 double compute_lb(const EngineState& st, const std::vector<uint64_t>& cov) {
     double lb = 0.0;
     for (int cw = 0; cw < st.c_words; ++cw) {
@@ -174,6 +180,171 @@ double compute_lb(const EngineState& st, const std::vector<uint64_t>& cov) {
         }
     }
     return lb;
+}
+
+// v13.7: Mathematically valid Dual-Ascent Lower Bound (guaranteed <= OPT for non-negative costs)
+double compute_disjoint_lb_ptr(
+    const EngineState& st,
+    const uint64_t* avail,
+    const uint64_t* cov
+) {
+    if ((int)st.lb_slack.size() < st.num_rows) {
+        st.lb_slack.resize(st.num_rows);
+        st.lb_row_uncov.resize(st.num_rows);
+    }
+    if ((int)st.lb_uc.size() < st.num_cols) {
+        st.lb_uc.resize(st.num_cols);
+    }
+
+    int c_words = st.c_words;
+    int r_words = st.r_words;
+
+    for (int rw = 0; rw < r_words; ++rw) {
+        uint64_t a = avail[rw];
+        while (a) {
+            int bit = ctz64(a);
+            a &= (a - 1ULL);
+            int r_id = (rw << 6) + bit;
+            if (st.row_cost[r_id] < -1e-9) return 0.0;
+            st.lb_slack[r_id] = st.row_cost[r_id];
+            int uncov_cnt = 0;
+            const uint64_t* rc_ptr = &st.row_cols[r_id * c_words];
+            for (int k = 0; k < c_words; ++k) {
+                uncov_cnt += popcnt64(rc_ptr[k] & ~cov[k] & st.primary_mask[k]);
+            }
+            st.lb_row_uncov[r_id] = uncov_cnt;
+        }
+    }
+
+    double total_lb = 0.0;
+
+    // Pass 0: Fractional dual initialization (ensures LB >= dynamic naive LB)
+    for (int cw = 0; cw < c_words; ++cw) {
+        uint64_t rem = (~cov[cw]) & st.primary_mask[cw];
+        while (rem) {
+            int bit = ctz64(rem);
+            rem &= (rem - 1ULL);
+            int c_idx = (cw << 6) + bit;
+
+            const uint64_t* col_ptr = &st.col_rows[c_idx * r_words];
+            double min_uc = 1e18;
+            bool any_row = false;
+            for (int rw = 0; rw < r_words; ++rw) {
+                uint64_t v = avail[rw] & col_ptr[rw];
+                while (v) {
+                    int rb = ctz64(v);
+                    v &= (v - 1ULL);
+                    int r_id = (rw << 6) + rb;
+                    any_row = true;
+                    int ucnt = st.lb_row_uncov[r_id];
+                    if (ucnt > 0) {
+                        double uc = st.row_cost[r_id] / (double)ucnt;
+                        if (uc < min_uc) min_uc = uc;
+                    }
+                }
+            }
+            if (!any_row) return 1e18;
+
+            double u_c = (min_uc < 1e17) ? min_uc : 0.0;
+            st.lb_uc[c_idx] = u_c;
+            total_lb += u_c;
+            if (u_c > 0.0) {
+                for (int rw = 0; rw < r_words; ++rw) {
+                    uint64_t v = avail[rw] & col_ptr[rw];
+                    while (v) {
+                        int rb = ctz64(v);
+                        v &= (v - 1ULL);
+                        int r_id = (rw << 6) + rb;
+                        st.lb_slack[r_id] -= u_c;
+                    }
+                }
+            }
+        }
+    }
+
+    // Pass 1: Greedy dual ascent consuming remaining positive row slacks
+    for (int cw = 0; cw < c_words; ++cw) {
+        uint64_t rem = (~cov[cw]) & st.primary_mask[cw];
+        while (rem) {
+            int bit = ctz64(rem);
+            rem &= (rem - 1ULL);
+            int c_idx = (cw << 6) + bit;
+
+            const uint64_t* col_ptr = &st.col_rows[c_idx * r_words];
+            double delta = 1e18;
+            for (int rw = 0; rw < r_words; ++rw) {
+                uint64_t v = avail[rw] & col_ptr[rw];
+                while (v) {
+                    int rb = ctz64(v);
+                    v &= (v - 1ULL);
+                    int r_id = (rw << 6) + rb;
+                    if (st.lb_slack[r_id] < delta) delta = st.lb_slack[r_id];
+                }
+            }
+            if (delta > 1e-12 && delta < 1e17) {
+                total_lb += delta;
+                for (int rw = 0; rw < r_words; ++rw) {
+                    uint64_t v = avail[rw] & col_ptr[rw];
+                    while (v) {
+                        int rb = ctz64(v);
+                        v &= (v - 1ULL);
+                        int r_id = (rw << 6) + rb;
+                        st.lb_slack[r_id] -= delta;
+                    }
+                }
+            }
+        }
+    }
+
+    return total_lb;
+}
+
+double compute_disjoint_lb(
+    const EngineState& st,
+    const std::vector<uint64_t>& avail,
+    const std::vector<uint64_t>& cov
+) {
+    return compute_disjoint_lb_ptr(st, avail.data(), cov.data());
+}
+
+// v13.7.1: Reduced-Cost Fixing at root (LB covers only columns NOT already covered by row r)
+void reduced_cost_fixing(
+    EngineState& st,
+    std::vector<uint64_t>& avail,
+    const std::vector<uint64_t>& cov,
+    double incumbent_cost
+) {
+    if (incumbent_cost >= 1e17) return;
+    std::vector<uint64_t> current_avail = avail;
+    std::vector<uint64_t> test_avail = avail;
+    std::vector<uint64_t> cov_with_r(st.c_words);
+    int r_words = st.r_words;
+
+    for (int rw = 0; rw < r_words; ++rw) {
+        uint64_t a = avail[rw];
+        while (a) {
+            int bit = ctz64(a);
+            a &= (a - 1ULL);
+            int r = (rw << 6) + bit;
+            if (st.row_cost[r] < -1e-9) continue;
+
+            test_avail = current_avail;
+            test_avail[rw] &= ~(1ULL << bit);
+
+            // v13.7.1 FIX: LB must cover only columns NOT already covered by row r
+            const uint64_t* rc_ptr = &st.row_cols[r * st.c_words];
+            for (int k = 0; k < st.c_words; ++k) {
+                cov_with_r[k] = cov[k] | rc_ptr[k];
+            }
+            double lb_if_excluded = compute_disjoint_lb(st, test_avail, cov_with_r);
+            if (lb_if_excluded >= 1e17) continue;
+
+            if (st.row_cost[r] + lb_if_excluded > incumbent_cost + 1e-9) {
+                current_avail[rw] &= ~(1ULL << bit);
+            }
+        }
+    }
+    avail = std::move(current_avail);
 }
 
 // v13.4: Greedy warm-start heuristic on local copies (used by Mode 0 fast-path)
@@ -514,14 +685,15 @@ bool grasp_warm_start(
     return true;
 }
 
-// v13.4: Optimality certificate check against lower bound
+// v13.7: Optimality certificate check using Dual-Ascent LB
 bool optimality_gap_check(
     const EngineState& st,
+    const std::vector<uint64_t>& init_avail,
     const std::vector<uint64_t>& init_cov,
     double greedy_cost,
     double gap_tolerance
 ) {
-    double lb = compute_lb(st, init_cov);
+    double lb = compute_disjoint_lb(st, init_avail, init_cov);
     if (lb >= greedy_cost) return true;
     double gap = (greedy_cost - lb) / std::max(1e-9, greedy_cost);
     return (gap <= gap_tolerance);
@@ -625,7 +797,23 @@ _CPP_SOURCE += r"""
                 if (dead_end) break;
             }
 
-            if (dead_end || (st.mode == 2 && !all_cov && (fr.cur_cost + rem_lb) >= (atomic_load_double(st.shared_best_cost) - 1e-9))) {
+            if (dead_end) {
+                sp--;
+                continue;
+            }
+
+            // v13.7: Use Dual-Ascent Disjoint Bound for pruning in mode==2 at shallow depths
+            bool use_disjoint = (st.mode == 2) && !all_cov && (sp <= 3) && (st.nodes < 100000);
+            if (use_disjoint) {
+                double disjoint_lb = compute_disjoint_lb_ptr(st, avail, cov);
+                if (disjoint_lb >= 1e17) {
+                    sp--;
+                    continue;
+                }
+                if (disjoint_lb > rem_lb) rem_lb = disjoint_lb;
+            }
+
+            if (st.mode == 2 && !all_cov && (fr.cur_cost + rem_lb) >= (atomic_load_double(st.shared_best_cost) - 1e-9)) {
                 sp--;
                 continue;
             }
@@ -821,6 +1009,9 @@ void run_cpp_solver(
     st.avail_arena.resize((size_t)max_depth * st.r_words, 0ULL);
     st.cov_arena.resize((size_t)max_depth * st.c_words, 0ULL);
     st.cand_arena.resize((size_t)max_depth * num_rows);
+    st.lb_slack.resize(num_rows);
+    st.lb_uc.resize(num_cols);
+    st.lb_row_uncov.resize(num_rows);
 """
 _CPP_SOURCE += r"""
     std::vector<int> col_freq(num_cols, 0);
@@ -934,7 +1125,7 @@ _CPP_SOURCE += r"""
                 }
 
                 if (found) {
-                    double lb = compute_lb(st, init_cov);
+                    double lb = compute_disjoint_lb(st, init_avail, init_cov);
                     int g_len = std::min((int)g_sol.size(), st.sol_stride);
 
                     if (g_cost > 1.5 * std::max(1e-9, lb)) {
@@ -947,7 +1138,7 @@ _CPP_SOURCE += r"""
                         st.best_sol_len = g_len;
                         update_atomic_min(shared_best_cost, g_cost);
 
-                        if (optimality_gap_check(st, init_cov, g_cost, 0.01)) {
+                        if (optimality_gap_check(st, init_avail, init_cov, g_cost, 0.01)) {
                             st.sol_count = 1;
                             atomic_store_int(abort_flag, 1);
                             skip_search = true;
@@ -969,7 +1160,7 @@ _CPP_SOURCE += r"""
                         st.best_sol_len = g_len;
                         update_atomic_min(shared_best_cost, grasp_cost);
 
-                        if (optimality_gap_check(st, init_cov, grasp_cost, 0.01)) {
+                        if (optimality_gap_check(st, init_avail, init_cov, grasp_cost, 0.01)) {
                             st.sol_count = 1;
                             atomic_store_int(abort_flag, 1);
                             skip_search = true;
@@ -977,6 +1168,14 @@ _CPP_SOURCE += r"""
                     }
                 }
             }
+        }
+    }
+
+    // v13.7: Reduced-Cost Fixing at root (once per solve)
+    if (mode == 2 && cover_mode == 1 && !skip_search) {
+        double incumbent = atomic_load_double(shared_best_cost);
+        if (incumbent < 1e17) {
+            reduced_cost_fixing(st, init_avail, init_cov, incumbent);
         }
     }
 
@@ -1018,7 +1217,8 @@ _CPP_SOURCE += r"""
         std::memcpy(out_best_sol, st.best_sol.data(), st.best_sol_len * sizeof(int));
     }
 }
-
+"""
+_CPP_SOURCE += r"""
 struct BoxRect { int r0, c0, h, w, clues; };
 
 void compute_spatial_weights_cpp(int N, const int* grid, std::vector<int>& weights) {
@@ -1116,8 +1316,8 @@ struct SudokuCppState {
     volatile int* abort_flag;
 
     // v13.6.1: Diagonal / Sudoku X variant support
-    int variant = 0;                     // 0 = classic, 1 = diagonal (X)
-    std::vector<uint8_t> cell_u3;        // per-cell diagonal membership (0/1/2/3 bitmask)
+    int variant = 0;
+    std::vector<uint8_t> cell_u3;
 
     // v13.6.2: propagate counter for advanced techniques throttling
     int propagate_counter = 0;
@@ -1146,7 +1346,6 @@ inline void mark_cell_dirty(SudokuCppState& st, int cell_idx) {
     st.dirty_units[u0 >> 6] |= (1ULL << (u0 & 63));
     st.dirty_units[u1 >> 6] |= (1ULL << (u1 & 63));
     st.dirty_units[u2 >> 6] |= (1ULL << (u2 & 63));
-    // v13.6.1: diagonal units (variant=1 only)
     if (st.variant == 1) {
         int u3 = st.cell_u3[cell_idx];
         if (u3 & 1) {
@@ -1173,7 +1372,6 @@ inline void sdk_record_fail(SudokuCppState& st, int cell_idx) {
     st.unit_w[st.cell_u0[cell_idx]] += 1.0;
     st.unit_w[st.cell_u1[cell_idx]] += 1.0;
     st.unit_w[st.cell_u2[cell_idx]] += 1.0;
-    // v13.6.1: diagonal units fail weight (variant=1 only)
     if (st.variant == 1) {
         int u3 = st.cell_u3[cell_idx];
         if (u3 & 1) st.unit_w[3 * st.N] += 1.0;
@@ -1225,7 +1423,6 @@ bool sdk_assign(SudokuCppState& st, int i, uint64_t bit) {
 }
 
 bool sdk_propagate(SudokuCppState& st) {
-    // v13.6.2: Option A throttling (run S2/S4/S5 at root and every s2_s4_s5_interval calls)
     st.propagate_counter++;
     bool allow_s2_s4_s5 = (st.N == 9) && (((st.propagate_counter - 1) % st.s2_s4_s5_interval) == 0);
 
@@ -1234,7 +1431,6 @@ bool sdk_propagate(SudokuCppState& st) {
         if (atomic_load_int(st.abort_flag) || st.hit_restart) return false;
         ch = false;
 
-        // v13.6.1: Scan 4 words when diagonal variant=1, else 3 words (zero overhead for classic)
         int n_w = (st.variant == 1) ? 4 : 3;
         for (int w = 0; w < n_w; ++w) {
             uint64_t mask = st.dirty_units[w];
@@ -1274,7 +1470,6 @@ bool sdk_propagate(SudokuCppState& st) {
             }
         }
 
-        // v13.6.2: Option B reordering — Naked Pairs runs FIRST before S2/S4/S5
         if (!ch && st.use_naked_pairs) {
             for (const auto& u : st.units) {
                 int n_u = (int)u.size();
@@ -1306,7 +1501,6 @@ bool sdk_propagate(SudokuCppState& st) {
         }
 
         if (!ch && allow_s2_s4_s5) {
-            // v13.6 Stage B: Hidden Pairs (S2)
             for (const auto& u : st.units) {
                 int n_u = (int)u.size();
                 for (int v1 = 0; v1 < 9; ++v1) {
@@ -1349,7 +1543,6 @@ bool sdk_propagate(SudokuCppState& st) {
         }
 
         if (!ch && allow_s2_s4_s5) {
-            // v13.6 Stage B: Pointing Pairs (S4)
             for (int br = 0; br < 3; ++br) {
                 for (int bc = 0; bc < 3; ++bc) {
                     int box_u_idx = 18 + br * 3 + bc;
@@ -1405,7 +1598,6 @@ bool sdk_propagate(SudokuCppState& st) {
         }
 
         if (!ch && allow_s2_s4_s5) {
-            // v13.6 Stage B: Box-Line Reduction (S5)
             for (int r = 0; r < 9; ++r) {
                 const auto& row_unit = st.units[r];
                 for (int v = 0; v < 9; ++v) {
@@ -1514,7 +1706,6 @@ void sdk_search_iterative(SudokuCppState& st) {
                 if (m & (m - 1ULL)) {
                     int cnt = popcnt64(m);
                     int sp_w = use_jitter ? (int)(st.next_rand() & 1023ULL) : st.spatial_w[i];
-                    // v13.6.1: Include diagonal unit weights when variant=1
                     double wsum = st.unit_w[st.cell_u0[i]] + st.unit_w[st.cell_u1[i]] + st.unit_w[st.cell_u2[i]];
                     if (st.variant == 1) {
                         int u3 = st.cell_u3[i];
@@ -1593,7 +1784,6 @@ void sdk_search_iterative(SudokuCppState& st) {
     }
 }
 
-// v13.6.1: Unified Sudoku solver helper supporting classic (0) and diagonal (1)
 void _run_cpp_sudoku_impl(
     int variant,
     int N, const int* raw_grid, const int* spatial_weights_in,
@@ -1613,7 +1803,6 @@ void _run_cpp_sudoku_impl(
     st.restart_count = 0;
     st.variant = variant;
 
-    // v13.6: Diversify RNG per thread (S1)
     uint64_t thread_hash = (uint64_t)std::hash<std::thread::id>{}(
         std::this_thread::get_id()
     );
@@ -1624,8 +1813,6 @@ void _run_cpp_sudoku_impl(
 
     st.ALL_MASK = (N == 64) ? ~0ULL : ((1ULL << N) - 1ULL);
     st.use_naked_pairs = (N >= 9 && N <= 25);
-
-    // v13.6.2: Initialize propagate counter
     st.propagate_counter = 0;
     st.s2_s4_s5_interval = 50;
 
@@ -1749,7 +1936,6 @@ void run_cpp_sudoku(
                          max_solutions, threshold, abort_flag, out_stats, out_sols);
 }
 
-// v13.6.1: Exported variant entry point (0 = classic, 1 = diagonal / X)
 void run_cpp_sudoku_variant(
     int N, const int* raw_grid, const int* spatial_weights_in,
     int mode, int max_solutions, int threshold, int variant,
@@ -1888,7 +2074,7 @@ def _load_cpp_lib():
     storage_dir = _get_storage_dir()
     ext = ".dll" if os.name == "nt" else ".so"
     src_hash = hashlib.sha256(_CPP_SOURCE.encode("utf-8")).hexdigest()[:16]
-    lib_path = os.path.join(storage_dir, f"stephano_core_v13_6_1_{src_hash}{ext}")
+    lib_path = os.path.join(storage_dir, f"stephano_core_v13_7_1_{src_hash}{ext}")
     compile_lock = lib_path + ".compile.lock"
 
     with _FileLock(compile_lock):
@@ -1928,7 +2114,6 @@ def _load_cpp_lib():
         ctypes.c_int, ctypes.c_int, ctypes.c_int,
         ctypes.POINTER(ctypes.c_int), ctypes.POINTER(_SolveStats), ctypes.POINTER(ctypes.c_int),
     ]
-    # v13.6.1: Variant Sudoku entry point
     lib.run_cpp_sudoku_variant.argtypes = [
         ctypes.c_int, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
         ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
@@ -2036,7 +2221,7 @@ class BanditLearner:
 
 class StephanoConundrum:
     """
-    StephanoConundrum (v13.6.1) — Cloud-Hardened Zero-Recursion C++17 Constraint Engine
+    StephanoConundrum (v13.7.1) — Cloud-Hardened Zero-Recursion C++17 Constraint Engine
     """
     MAX_ARENA_CANDIDATES = 50_000_000
 
@@ -2172,7 +2357,7 @@ class StephanoConundrum:
 
         if variant_id == 1:
             raise NotImplementedError(
-                "solve_sudoku_batch with diagonal variant is not supported in v13.6.1. "
+                "solve_sudoku_batch with diagonal variant is not supported in v13.7.1. "
                 "Use solve() with variant='diagonal' for individual puzzles."
             )
 
