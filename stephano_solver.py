@@ -14,8 +14,7 @@ import threading
 import time
 import uuid
 
-# v13.7.1: Version identifier (reduced_cost_fixing cov_with_r bugfix)
-__version__ = "13.7.1"
+__version__ = "13.7"
 
 _CPP_SOURCE = r"""
 #include <cstdint>
