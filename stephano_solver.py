@@ -14,8 +14,7 @@ import threading
 import time
 import uuid
 
-# v13.5.1: Version identifier
-__version__ = "13.5.1"
+__version__ = "13.6"
 
 _CPP_SOURCE = r"""
 #include <cstdint>
@@ -26,6 +25,7 @@ _CPP_SOURCE = r"""
 #include <thread>
 #include <atomic>
 #include <chrono>
+#include <functional>
 
 extern "C" {
 
@@ -913,12 +913,10 @@ _CPP_SOURCE += r"""
                 double g_cost = 0.0;
                 std::vector<int> g_sol;
 
-                // Step 1: Multi-heuristic greedy (3 heuristics)
                 if (greedy_warm_start_multi(st, init_avail, init_cov, g_cost, g_sol)) {
                     found = true;
                 }
 
-                // Step 2: GRASP (only for larger problems num_cols >= 200)
                 if (num_cols >= 200) {
                     int grasp_iters = (num_cols >= 500) ? 20 : 10;
                     double grasp_cost = 0.0;
@@ -1117,6 +1115,10 @@ struct SudokuCppState {
     int* out_sols;
     volatile int* abort_flag;
 
+    // v13.6.2: propagate counter for advanced techniques throttling
+    int propagate_counter = 0;
+    int s2_s4_s5_interval = 50;
+
     inline uint64_t next_rand() {
         uint64_t x = rng_state;
         x ^= x << 13;
@@ -1201,6 +1203,10 @@ bool sdk_assign(SudokuCppState& st, int i, uint64_t bit) {
 }
 
 bool sdk_propagate(SudokuCppState& st) {
+    // v13.6.2: Option A throttling (run S2/S4/S5 at root and every s2_s4_s5_interval calls)
+    st.propagate_counter++;
+    bool allow_s2_s4_s5 = (st.N == 9) && (((st.propagate_counter - 1) % st.s2_s4_s5_interval) == 0);
+
     bool ch = true;
     while (ch) {
         if (atomic_load_int(st.abort_flag) || st.hit_restart) return false;
@@ -1243,6 +1249,7 @@ bool sdk_propagate(SudokuCppState& st) {
             }
         }
 
+        // v13.6.2: Option B reordering — Naked Pairs runs FIRST before S2/S4/S5
         if (!ch && st.use_naked_pairs) {
             for (const auto& u : st.units) {
                 int n_u = (int)u.size();
@@ -1270,6 +1277,169 @@ bool sdk_propagate(SudokuCppState& st) {
                     if (ch) break;
                 }
                 if (ch) break;
+            }
+        }
+
+        if (!ch && allow_s2_s4_s5) {
+            // v13.6 Stage B: Hidden Pairs (S2)
+            for (const auto& u : st.units) {
+                int n_u = (int)u.size();
+                for (int v1 = 0; v1 < 9; ++v1) {
+                    for (int v2 = v1 + 1; v2 < 9; ++v2) {
+                        uint64_t mask = (1ULL << v1) | (1ULL << v2);
+                        int count = 0;
+                        int last_i1 = -1, last_i2 = -1;
+                        for (int a = 0; a < n_u; ++a) {
+                            int cell = u[a];
+                            uint64_t b = st.board[cell];
+                            if ((b & (b - 1ULL)) != 0ULL && (b & mask)) {
+                                count++;
+                                if (count == 1) last_i1 = cell;
+                                else if (count == 2) last_i2 = cell;
+                                else break;
+                            }
+                        }
+                        if (count == 2 && last_i1 != -1 && last_i2 != -1) {
+                            uint64_t b1 = st.board[last_i1];
+                            uint64_t b2 = st.board[last_i2];
+                            if ((b1 & mask) == mask && (b2 & mask) == mask) {
+                                uint64_t extra1 = b1 & ~mask;
+                                uint64_t extra2 = b2 & ~mask;
+                                if (extra1) {
+                                    if (!sdk_elim(st, last_i1, extra1)) return false;
+                                    ch = true;
+                                }
+                                if (extra2) {
+                                    if (!sdk_elim(st, last_i2, extra2)) return false;
+                                    ch = true;
+                                }
+                            }
+                        }
+                        if (ch) break;
+                    }
+                    if (ch) break;
+                }
+                if (ch) break;
+            }
+        }
+
+        if (!ch && allow_s2_s4_s5) {
+            // v13.6 Stage B: Pointing Pairs (S4)
+            for (int br = 0; br < 3; ++br) {
+                for (int bc = 0; bc < 3; ++bc) {
+                    int box_u_idx = 18 + br * 3 + bc;
+                    const auto& box = st.units[box_u_idx];
+                    for (int v = 0; v < 9; ++v) {
+                        uint64_t vbit = 1ULL << v;
+                        int only_row = -1, only_col = -1;
+                        bool same_row = true, same_col = true;
+                        bool any_found = false;
+                        for (int cell : box) {
+                            if (st.board[cell] & vbit) {
+                                any_found = true;
+                                int r = st.cell_u0[cell];
+                                int c = st.cell_u1[cell];
+                                if (only_row == -1) only_row = r;
+                                else if (only_row != r) same_row = false;
+                                if (only_col == -1) only_col = c;
+                                else if (only_col != c) same_col = false;
+                            }
+                        }
+                        if (!any_found) continue;
+
+                        if (same_row && only_row != -1) {
+                            const auto& row_unit = st.units[only_row];
+                            for (int cell : row_unit) {
+                                int cell_box = st.cell_u2[cell] - 18;
+                                if (cell_box != br * 3 + bc) {
+                                    if (st.board[cell] & vbit) {
+                                        if (!sdk_elim(st, cell, vbit)) return false;
+                                        ch = true;
+                                    }
+                                }
+                            }
+                        }
+                        if (same_col && only_col != -1) {
+                            const auto& col_unit = st.units[only_col];
+                            for (int cell : col_unit) {
+                                int cell_box = st.cell_u2[cell] - 18;
+                                if (cell_box != br * 3 + bc) {
+                                    if (st.board[cell] & vbit) {
+                                        if (!sdk_elim(st, cell, vbit)) return false;
+                                        ch = true;
+                                    }
+                                }
+                            }
+                        }
+                        if (ch) break;
+                    }
+                    if (ch) break;
+                }
+                if (ch) break;
+            }
+        }
+
+        if (!ch && allow_s2_s4_s5) {
+            // v13.6 Stage B: Box-Line Reduction (S5)
+            for (int r = 0; r < 9; ++r) {
+                const auto& row_unit = st.units[r];
+                for (int v = 0; v < 9; ++v) {
+                    uint64_t vbit = 1ULL << v;
+                    int only_box = -1;
+                    bool same_box = true, any_found = false;
+                    for (int cell : row_unit) {
+                        if (st.board[cell] & vbit) {
+                            any_found = true;
+                            int b = st.cell_u2[cell];
+                            if (only_box == -1) only_box = b;
+                            else if (only_box != b) same_box = false;
+                        }
+                    }
+                    if (any_found && same_box && only_box != -1) {
+                        const auto& box_unit = st.units[only_box];
+                        for (int cell : box_unit) {
+                            if (st.cell_u0[cell] != r) {
+                                if (st.board[cell] & vbit) {
+                                    if (!sdk_elim(st, cell, vbit)) return false;
+                                    ch = true;
+                                }
+                            }
+                        }
+                    }
+                    if (ch) break;
+                }
+                if (ch) break;
+            }
+            if (!ch) {
+                for (int c = 0; c < 9; ++c) {
+                    const auto& col_unit = st.units[9 + c];
+                    for (int v = 0; v < 9; ++v) {
+                        uint64_t vbit = 1ULL << v;
+                        int only_box = -1;
+                        bool same_box = true, any_found = false;
+                        for (int cell : col_unit) {
+                            if (st.board[cell] & vbit) {
+                                any_found = true;
+                                int b = st.cell_u2[cell];
+                                if (only_box == -1) only_box = b;
+                                else if (only_box != b) same_box = false;
+                            }
+                        }
+                        if (any_found && same_box && only_box != -1) {
+                            const auto& box_unit = st.units[only_box];
+                            for (int cell : box_unit) {
+                                if (st.cell_u1[cell] != 9 + c) {
+                                    if (st.board[cell] & vbit) {
+                                        if (!sdk_elim(st, cell, vbit)) return false;
+                                        ch = true;
+                                    }
+                                }
+                            }
+                        }
+                        if (ch) break;
+                    }
+                    if (ch) break;
+                }
             }
         }
     }
@@ -1409,9 +1579,23 @@ void run_cpp_sudoku(
     st.N = N; st.B = B; st.SIZE = N * N; st.mode = mode;
     st.max_solutions = max_solutions; st.threshold = threshold;
     st.restart_count = 0;
-    st.rng_state = 0x9E3779B97F4A7C15ULL ^ (uint64_t)threshold;
+
+    // v13.6: Diversify RNG per thread (S1)
+    uint64_t thread_hash = (uint64_t)std::hash<std::thread::id>{}(
+        std::this_thread::get_id()
+    );
+    st.rng_state = 0x9E3779B97F4A7C15ULL
+                 ^ (uint64_t)threshold
+                 ^ thread_hash;
+    if (st.rng_state == 0ULL) st.rng_state = 0x9E3779B97F4A7C15ULL;
+
     st.ALL_MASK = (N == 64) ? ~0ULL : ((1ULL << N) - 1ULL);
     st.use_naked_pairs = (N >= 9 && N <= 25);
+
+    // v13.6.2: Initialize propagate counter
+    st.propagate_counter = 0;
+    st.s2_s4_s5_interval = 50;
+
     st.nodes = 0; st.conflicts = 0; st.sol_count = 0;
     st.out_sols = out_sols; st.abort_flag = abort_flag;
 
@@ -1625,7 +1809,7 @@ def _load_cpp_lib():
     storage_dir = _get_storage_dir()
     ext = ".dll" if os.name == "nt" else ".so"
     src_hash = hashlib.sha256(_CPP_SOURCE.encode("utf-8")).hexdigest()[:16]
-    lib_path = os.path.join(storage_dir, f"stephano_core_v13_5_1_{src_hash}{ext}")
+    lib_path = os.path.join(storage_dir, f"stephano_core_v13_6_2_{src_hash}{ext}")
     compile_lock = lib_path + ".compile.lock"
 
     with _FileLock(compile_lock):
@@ -1684,7 +1868,6 @@ class BanditLearner:
         self.discount = discount
         self._thread_lock = threading.RLock()
         self.memory = self._load_unsafe()
-        # v13.5.1: Write-behind cache
         self._dirty = False
         self._update_count = 0
         self._flush_interval = 10
@@ -1719,13 +1902,11 @@ class BanditLearner:
             pass
 
     def _flush(self):
-        """v13.5.1: Write cached memory to disk under file lock."""
         with self._thread_lock:
             self._flush_unlocked()
 
     def select_arm(self, fingerprint, arms):
         with self._thread_lock:
-            # v13.5.1: Use cached memory; no disk read on cache hit
             if fingerprint not in self.memory:
                 self.memory[fingerprint] = {
                     arm: {"pulls": 0.0, "reward_sum": 0.0} for arm in arms
@@ -1750,7 +1931,6 @@ class BanditLearner:
 
     def update(self, fingerprint, arm, elapsed_time, solved):
         with self._thread_lock:
-            # v13.5.1: Modify cached memory, defer disk write
             if fingerprint not in self.memory:
                 self.memory[fingerprint] = {}
             if arm not in self.memory[fingerprint]:
@@ -1771,7 +1951,7 @@ class BanditLearner:
 
 class StephanoConundrum:
     """
-    StephanoConundrum (v13.5.1) — Cloud-Hardened Zero-Recursion C++17 Constraint Engine
+    StephanoConundrum (v13.6.2) — Cloud-Hardened Zero-Recursion C++17 Constraint Engine
     """
     MAX_ARENA_CANDIDATES = 50_000_000
 
@@ -1970,8 +2150,13 @@ class StephanoConundrum:
         try:
             timer.start()
             if chosen_arm == "cpp_spatial_portfolio" and mode_id == 0:
-                with ThreadPoolExecutor(max_workers=2) as ex:
-                    futs = [ex.submit(worker, 12), ex.submit(worker, 3)]
+                with ThreadPoolExecutor(max_workers=4) as ex:
+                    futs = [
+                        ex.submit(worker, 12),
+                        ex.submit(worker, 12),
+                        ex.submit(worker, 3),
+                        ex.submit(worker, 3),
+                    ]
                     winner = None
                     for fut in as_completed(futs):
                         r = fut.result()
@@ -1983,7 +2168,7 @@ class StephanoConundrum:
                         winner = futs[0].result()
                         winner["winner_arm"] = chosen_arm
                     winner["time"] = time.time() - t0
-                    winner["engine"] = f"C++17 Iterative Spatial Portfolio ({N}x{N})"
+                    winner["engine"] = f"C++17 Iterative Spatial Portfolio 4W ({N}x{N})"
                     return winner
             else:
                 th = 12 if chosen_arm != "conflict_wdeg_th3" else 3
@@ -2054,7 +2239,6 @@ class StephanoConundrum:
 
         return total_cost, sol
 
-    # v13.5.1: Single-heuristic greedy (heuristic 0: cost / uncovered)
     def _greedy_warm_start_py(self, num_cols, rows_list, row_costs, cover_type):
         """Single-heuristic greedy (heuristic 0: cost / uncovered)."""
         return self._greedy_warm_start_py_h(
@@ -2133,7 +2317,6 @@ class StephanoConundrum:
                 and abort_flag.value == 1
                 and stats.nodes == 0
             )
-            # v13.5.1: Fallback preserves opt_proven as False (never fakes optimality proof)
             if greedy_tight and not solved and g_sol is not None:
                 solved = True
                 sol_rows = sorted(g_sol)
