@@ -14,7 +14,8 @@ import threading
 import time
 import uuid
 
-__version__ = "13.7"
+# v13.7.1: Version identifier (P0 fix: accurate search_status & optimal_proven)
+__version__ = "13.7.1"
 
 _CPP_SOURCE = r"""
 #include <cstdint>
@@ -1217,6 +1218,7 @@ _CPP_SOURCE += r"""
     }
 }
 """
+
 _CPP_SOURCE += r"""
 struct BoxRect { int r0, c0, h, w, clues; };
 
@@ -2569,6 +2571,7 @@ class StephanoConundrum:
                 "solved": False, "solution": None, "all_solutions": None,
                 "solutions_count": 0, "best_cost": None, "nodes": 0,
                 "optimal_proven": False,
+                "search_status": "infeasible",
                 "time": time.time() - t0, "engine": "C++17 Zero-Alloc Iterative Arena (Empty Input Guard)",
                 "winner_arm": chosen_arm,
             }
@@ -2628,17 +2631,34 @@ class StephanoConundrum:
             sol_rows = sorted(best_sol[: best_len.value]) if solved else None
             best_cost = stats.best_cost if solved else None
             sols_count = stats.solutions_count
-            opt_proven = (
-                stats.best_cost > 0
-                and solved
-                and abort_flag.value == 1
-                and stats.nodes == 0
-            )
-            if greedy_tight and not solved and g_sol is not None:
-                solved = True
-                sol_rows = sorted(g_sol)
-                best_cost = g_cost
-                sols_count = max(1, sols_count)
+
+            # v13.7.1 FIX: Determine search_status accurately
+            search_status = "unknown"
+            if not solved:
+                if greedy_tight and g_sol is not None:
+                    solved = True
+                    sol_rows = sorted(g_sol)
+                    best_cost = g_cost
+                    sols_count = max(1, sols_count)
+                    search_status = "greedy_shortcut"
+                elif abort_flag.value == 1 and stats.nodes > 0:
+                    search_status = "timeout"
+                else:
+                    search_status = "infeasible"
+            else:
+                if mode_id == 0:
+                    search_status = "first_solution"
+                elif stats.nodes == 0 and abort_flag.value == 1:
+                    search_status = "gap_1pct"
+                elif stats.nodes == 0 and abort_flag.value == 0:
+                    search_status = "unknown"
+                elif abort_flag.value == 0:
+                    search_status = "exhaustive"
+                else:
+                    search_status = "timeout_with_solution"
+
+            # v13.7.1: optimal_proven is True ONLY when search was exhaustive
+            opt_proven = (search_status == "exhaustive") and (stats.nodes > 0) and solved
 
             all_list = (
                 [sorted(all_sols[i * sol_stride : i * sol_stride + all_lens[i]]) for i in range(min(stats.solutions_count, max_solutions))]
@@ -2649,6 +2669,7 @@ class StephanoConundrum:
                 "solutions_count": sols_count, "best_cost": best_cost,
                 "nodes": stats.nodes,
                 "optimal_proven": opt_proven,
+                "search_status": search_status,
                 "winner_arm": "cpp_fail_first_only" if strat_id == 1 else "cpp_lcv_only",
             }
 
