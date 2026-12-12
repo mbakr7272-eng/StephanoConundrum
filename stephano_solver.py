@@ -14,8 +14,8 @@ import threading
 import time
 import uuid
 
-# v13.7.2: Version identifier (P1 technical debt fixes: T.H1-T.H5)
-__version__ = "13.7.2"
+# v13.7.3: Version identifier (P2 fixes: 5D fingerprint + magic number docs + Bandit tests)
+__version__ = "13.7.3"
 
 _CPP_SOURCE = r"""
 #include <cstdint>
@@ -126,7 +126,10 @@ bool propagate_ec(EngineState& st, uint64_t* avail, uint64_t* cov, int* cur_sol,
                 if (total_r == 0) {
                     st.conflicts++;
                     st.col_w[c_idx] += 1.0;
+                    // v13.7.3 DOC: 127 -> period mask for column weight decay (every 128 conflicts).
+                    // Rationale: amortized O(N) decay is cheap enough and tracks changing column difficulty.
                     if ((st.conflicts & 127) == 0) {
+                        // v13.7.3 DOC: 0.9 -> 10% multiplicative decay to forget stale weight and bound growth.
                         for (int k = 0; k < st.num_cols; ++k) st.col_w[k] *= 0.9;
                     }
                     return false;
@@ -788,6 +791,7 @@ _CPP_SOURCE += r"""
                     if (cnt == 0) { dead_end = true; break; }
                     if (st.mode == 2) rem_lb += dyn_min_uc;
 
+                    // v13.7.3 DOC: 0.001 -> small column-weight scaling for tie-breaking in fail-first strategy (strategy == 1).
                     double score = (st.strategy == 1) ? (cnt - st.col_w[c_idx] * 0.001) : (double)cnt;
                     if (score < best_score) {
                         best_score = score;
@@ -802,7 +806,8 @@ _CPP_SOURCE += r"""
                 continue;
             }
 
-            // v13.7: Use Dual-Ascent Disjoint Bound for pruning in mode==2 at shallow depths
+            // v13.7.3 DOC: sp <= 3 -> use Dual-Ascent LB only at shallow depths 0..3 (deeper nodes incur too much cost).
+            // st.nodes < 100000 -> switch to fast naive LB after 100K nodes to preserve search throughput.
             bool use_disjoint = (st.mode == 2) && !all_cov && (sp <= 3) && (st.nodes < 100000);
             if (use_disjoint) {
                 double disjoint_lb = compute_disjoint_lb_ptr(st, avail, cov);
@@ -1133,6 +1138,8 @@ _CPP_SOURCE += r"""
                     double lb = compute_disjoint_lb(st, init_avail, init_cov);
                     int g_len = std::min((int)g_sol.size(), st.sol_stride);
 
+                    // v13.7.3 DOC: 1.5 -> greedy acceptance margin. Accept greedy as pruning bound
+                    // only if greedy_cost <= 1.5 * LB; otherwise keep bound loose (1e18).
                     if (g_cost > 1.5 * std::max(1e-9, lb)) {
                         st.local_best_cost = g_cost;
                         std::memcpy(st.best_sol.data(), g_sol.data(), g_len * sizeof(int));
@@ -1143,6 +1150,7 @@ _CPP_SOURCE += r"""
                         st.best_sol_len = g_len;
                         update_atomic_min(shared_best_cost, g_cost);
 
+                        // v13.7.3 DOC: 0.01 -> 1% gap tolerance for optimality certificate short-circuit.
                         if (optimality_gap_check(st, init_avail, init_cov, g_cost, 0.01)) {
                             st.sol_count = 1;
                             atomic_store_int(abort_flag, 1);
@@ -1165,6 +1173,7 @@ _CPP_SOURCE += r"""
                         st.best_sol_len = g_len;
                         update_atomic_min(shared_best_cost, grasp_cost);
 
+                        // v13.7.3 DOC: 0.01 -> 1% gap tolerance for optimality certificate short-circuit.
                         if (optimality_gap_check(st, init_avail, init_cov, grasp_cost, 0.01)) {
                             st.sol_count = 1;
                             atomic_store_int(abort_flag, 1);
@@ -1383,7 +1392,9 @@ inline void sdk_record_fail(SudokuCppState& st, int cell_idx) {
         if (u3 & 1) st.unit_w[3 * st.N] += 1.0;
         if (u3 & 2) st.unit_w[3 * st.N + 1] += 1.0;
     }
+    // v13.7.3 DOC: 255 -> Sudoku unit weight decay period (every 256 conflicts).
     if ((st.conflicts & 255) == 0) {
+        // v13.7.3 DOC: 0.92 -> 8% decay toward baseline 1.0 to keep unit weights bounded.
         for (double& w : st.unit_w) w = 1.0 + (w - 1.0) * 0.92;
     }
     if (st.conflicts >= st.restart_limit) {
@@ -1711,6 +1722,7 @@ void sdk_search_iterative(SudokuCppState& st) {
                 uint64_t m = st.board[i];
                 if (m & (m - 1ULL)) {
                     int cnt = popcnt64(m);
+                    // v13.7.3 DOC: 1023 -> 10-bit random jitter range (0..1023) used on Luby restarts.
                     int sp_w = use_jitter ? (int)(st.next_rand() & 1023ULL) : st.spatial_w[i];
                     double wsum = st.unit_w[st.cell_u0[i]] + st.unit_w[st.cell_u1[i]] + st.unit_w[st.cell_u2[i]];
                     if (st.variant == 1) {
@@ -2063,7 +2075,6 @@ def _compile_and_load(lib_path):
         # v13.7.2: -march=native is opt-in (was opt-out) for cross-platform safety
         if os.environ.get("STEPHANO_NATIVE_BUILD") == "1":
             cmd.append("-march=native")
-        # Keep backward compat: STEPHANO_PORTABLE_BUILD=1 also disables native
         if os.environ.get("STEPHANO_PORTABLE_BUILD") == "1":
             cmd = [c for c in cmd if c != "-march=native"]
         if os.name != "nt":
@@ -2089,7 +2100,7 @@ def _load_cpp_lib():
         if (os.environ.get("STEPHANO_NATIVE_BUILD") == "1" and os.environ.get("STEPHANO_PORTABLE_BUILD") != "1")
         else "portable"
     )
-    lib_path = os.path.join(storage_dir, f"stephano_core_v13_7_2_{build_tag}_{src_hash}{ext}")
+    lib_path = os.path.join(storage_dir, f"stephano_core_v13_7_3_{build_tag}_{src_hash}{ext}")
     compile_lock = lib_path + ".compile.lock"
 
     with _FileLock(compile_lock):
@@ -2236,13 +2247,21 @@ class BanditLearner:
 
 class StephanoConundrum:
     """
-    StephanoConundrum (v13.7.2) — Cloud-Hardened Zero-Recursion C++17 Constraint Engine
+    StephanoConundrum (v13.7.3) — Cloud-Hardened Zero-Recursion C++17 Constraint Engine
     """
     # v13.7.2: First solve() call per (num_cols, num_rows) shape can be
     # 1.5-2.0x slower than subsequent calls due to BanditLearner
     # exploration (UCB1 requires initial samples). This is expected.
     # See docs/cold_start.md for details.
     MAX_ARENA_CANDIDATES = 50_000_000
+
+    @staticmethod
+    def _bucket(value, thresholds):
+        """v13.7.3: Bucket a value into [0..len(thresholds)] groups."""
+        for i, t in enumerate(thresholds):
+            if value < t:
+                return i
+        return len(thresholds)
 
     def __init__(self, time_limit=15.0, memory_file="stephano_brain.json"):
         if time_limit <= 0:
@@ -2353,7 +2372,13 @@ class StephanoConundrum:
 
             density = sum(len(r) for r in cleaned_problem) / max(1, num_cols * num_rows)
             ctype = "set" if cover_type in ("set", "set_cover", ">=") else "exact"
-            fp = f"{ctype}_cover_d{int(density*100)}_mode_{mode}"
+            mode_bucket = {"first": 0, "all": 1, "optimal": 2}.get(mode, 0)
+            # v13.7.3: Refined fingerprint (5-dimensional bucketing)
+            size_bucket_c = self._bucket(num_cols, [100, 300, 1000])
+            size_bucket_r = self._bucket(num_rows, [100, 300, 1000])
+            dens_bucket = self._bucket(int(density * 1000), [20, 50, 100, 200])
+            fp = f"{ctype}_c{size_bucket_c}_r{size_bucket_r}_d{dens_bucket}_m{mode_bucket}"
+
             arms = ("cpp_parallel_portfolio", "cpp_lcv_only", "cpp_fail_first_only")
             chosen_arm = self.brain.select_arm(fp, arms)
             res = self._run_cpp_engine(
@@ -2376,7 +2401,7 @@ class StephanoConundrum:
 
         if variant_id == 1:
             raise NotImplementedError(
-                "solve_sudoku_batch with diagonal variant is not supported in v13.7.2. "
+                "solve_sudoku_batch with diagonal variant is not supported in v13.7.3. "
                 "Use solve() with variant='diagonal' for individual puzzles."
             )
 
