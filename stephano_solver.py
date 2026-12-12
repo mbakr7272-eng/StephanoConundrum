@@ -14,8 +14,8 @@ import threading
 import time
 import uuid
 
-# v13.7.1: Version identifier (P0 fix: accurate search_status & optimal_proven)
-__version__ = "13.7.1"
+# v13.7.2: Version identifier (P1 technical debt fixes: T.H1-T.H5)
+__version__ = "13.7.2"
 
 _CPP_SOURCE = r"""
 #include <cstdint>
@@ -1034,6 +1034,11 @@ _CPP_SOURCE += r"""
             col_freq[c]++;
             if (avg_c_cost < st.col_min_cost[c]) st.col_min_cost[c] = avg_c_cost;
         }
+        // v13.7.2 ASSUMPTION: dummy_row_for_col[c] = r only when r_size == 1,
+        // i.e., r covers exactly column c and nothing else. If a row covers
+        // exactly one column c, it is safe to treat c as "dummy" — r will be
+        // added to the final solution automatically. The condition
+        // `row_sizes[r] == 1` guarantees r is not shared with other columns.
         if (cover_mode == 0 && mode != 2 && row_sizes[r] == 1 && first_c >= 0 && st.dummy_row_for_col[first_c] == -1) {
             st.primary_mask[first_c >> 6] &= ~(1ULL << (first_c & 63));
             st.dummy_row_for_col[first_c] = r;
@@ -2055,8 +2060,12 @@ def _compile_and_load(lib_path):
         with open(cpp_tmp, "w", encoding="utf-8") as f:
             f.write(_CPP_SOURCE)
         cmd = ["g++", "-O3", "-std=c++17", "-pthread", "-shared"]
-        if os.environ.get("STEPHANO_PORTABLE_BUILD") != "1":
+        # v13.7.2: -march=native is opt-in (was opt-out) for cross-platform safety
+        if os.environ.get("STEPHANO_NATIVE_BUILD") == "1":
             cmd.append("-march=native")
+        # Keep backward compat: STEPHANO_PORTABLE_BUILD=1 also disables native
+        if os.environ.get("STEPHANO_PORTABLE_BUILD") == "1":
+            cmd = [c for c in cmd if c != "-march=native"]
         if os.name != "nt":
             cmd.append("-fPIC")
         cmd.extend([cpp_tmp, "-o", lib_tmp])
@@ -2075,7 +2084,12 @@ def _load_cpp_lib():
     storage_dir = _get_storage_dir()
     ext = ".dll" if os.name == "nt" else ".so"
     src_hash = hashlib.sha256(_CPP_SOURCE.encode("utf-8")).hexdigest()[:16]
-    lib_path = os.path.join(storage_dir, f"stephano_core_v13_7_1_{src_hash}{ext}")
+    build_tag = (
+        "native"
+        if (os.environ.get("STEPHANO_NATIVE_BUILD") == "1" and os.environ.get("STEPHANO_PORTABLE_BUILD") != "1")
+        else "portable"
+    )
+    lib_path = os.path.join(storage_dir, f"stephano_core_v13_7_2_{build_tag}_{src_hash}{ext}")
     compile_lock = lib_path + ".compile.lock"
 
     with _FileLock(compile_lock):
@@ -2222,8 +2236,12 @@ class BanditLearner:
 
 class StephanoConundrum:
     """
-    StephanoConundrum (v13.7.1) — Cloud-Hardened Zero-Recursion C++17 Constraint Engine
+    StephanoConundrum (v13.7.2) — Cloud-Hardened Zero-Recursion C++17 Constraint Engine
     """
+    # v13.7.2: First solve() call per (num_cols, num_rows) shape can be
+    # 1.5-2.0x slower than subsequent calls due to BanditLearner
+    # exploration (UCB1 requires initial samples). This is expected.
+    # See docs/cold_start.md for details.
     MAX_ARENA_CANDIDATES = 50_000_000
 
     def __init__(self, time_limit=15.0, memory_file="stephano_brain.json"):
@@ -2358,7 +2376,7 @@ class StephanoConundrum:
 
         if variant_id == 1:
             raise NotImplementedError(
-                "solve_sudoku_batch with diagonal variant is not supported in v13.7.1. "
+                "solve_sudoku_batch with diagonal variant is not supported in v13.7.2. "
                 "Use solve() with variant='diagonal' for individual puzzles."
             )
 
